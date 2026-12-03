@@ -253,6 +253,90 @@ def group_cards_by_month(cards):
     return groups
 
 
+def write_pwa_assets():
+    """生成 manifest、Service Worker 與主畫面圖示，令頁面可安裝到手機。"""
+    manifest = {
+        "name": "澳門日報即時新聞（個人版）",
+        "short_name": "即時新聞",
+        "description": "個人自用閱讀頁；內容版權屬澳門日報及其原作者所有。",
+        "start_url": "./",
+        "scope": "./",
+        "display": "standalone",
+        "background_color": "#fafafa",
+        "theme_color": "#2c6fb0",
+        "icons": [
+            {"src": "icons/icon-192.png", "sizes": "192x192",
+             "type": "image/png", "purpose": "any maskable"},
+            {"src": "icons/icon-512.png", "sizes": "512x512",
+             "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+    with open(os.path.join(OUT_DIR, "manifest.webmanifest"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+    sw = """// 網絡優先：有新內容就更新，斷網時回退快取
+const CACHE = 'modaily-v1';
+
+self.addEventListener('install', () => self.skipWaiting());
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
+    ).then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET') return;
+  e.respondWith(
+    fetch(e.request)
+      .then((res) => {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
+        return res;
+      })
+      .catch(() => caches.match(e.request))
+  );
+});
+"""
+    with open(os.path.join(OUT_DIR, "sw.js"), "w", encoding="utf-8") as f:
+        f.write(sw)
+
+    icons_dir = os.path.join(OUT_DIR, "icons")
+    os.makedirs(icons_dir, exist_ok=True)
+    try:
+        from PIL import Image, ImageDraw
+
+        def make_icon(size, path):
+            img = Image.new("RGB", (size, size), "#2c6fb0")
+            d = ImageDraw.Draw(img)
+            s = size / 512.0
+            pad = int(92 * s)
+            top, bottom = int(118 * s), size - int(118 * s)
+            d.rounded_rectangle((pad, top, size - pad, bottom),
+                                radius=int(26 * s), fill="#ffffff")
+            # 報頭色塊
+            d.rounded_rectangle((pad + int(22 * s), top + int(22 * s),
+                                 size - pad - int(22 * s), top + int(52 * s)),
+                                radius=int(9 * s), fill="#2c6fb0")
+            # 內文線條
+            line_x2 = size - pad - int(22 * s)
+            for i in range(4):
+                y = top + int(74 * s) + i * int(36 * s)
+                x2 = line_x2 - (int(56 * s) if i == 3 else 0)
+                d.rounded_rectangle((pad + int(22 * s), y, x2, y + int(13 * s)),
+                                    radius=int(6 * s), fill="#c9d6e4")
+            img.save(path, "PNG")
+
+        make_icon(512, os.path.join(icons_dir, "icon-512.png"))
+        make_icon(192, os.path.join(icons_dir, "icon-192.png"))
+        make_icon(180, os.path.join(icons_dir, "apple-touch-icon.png"))
+        print("主畫面圖示已生成")
+    except Exception as e:
+        print(f"圖示生成失敗（略過，頁面仍可安裝但無圖示）: {e}")
+
+
 def generate_html(cards, articles, fetched_at):
     groups = group_cards_by_month(cards)
 
@@ -263,6 +347,15 @@ def generate_html(cards, articles, fetched_at):
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>即時新聞 - 澳門日報</title>
+<meta name="description" content="個人自用閱讀頁；內容版權屬澳門日報及其原作者所有。">
+<meta name="theme-color" content="#2c6fb0">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="即時新聞">
 <style>
   * { box-sizing: border-box; }
   body {
@@ -299,6 +392,25 @@ def generate_html(cards, articles, fetched_at):
   .gate-card button:active { background: #245a92; }
   .gate-err { min-height: 18px; margin-top: 9px; font-size: 12.5px; color: #b8342a; }
   .gate-hint { margin-top: 12px; font-size: 12px; color: #8a9099; line-height: 1.6; }
+  .gate-legal {
+    margin-top: 14px; padding-top: 12px; border-top: 1px solid #eef0f3;
+    font-size: 11.5px; color: #9299a3; line-height: 1.65;
+  }
+
+  /* ===== 安裝到主畫面 ===== */
+  #installBtn {
+    display: none; width: 100%; align-items: center; justify-content: center; gap: 6px;
+    margin-bottom: 8px; padding: 10px 12px;
+    border: 1px solid #d9dde3; background: #fff; border-radius: 8px;
+    font-size: 13px; font-family: inherit; color: #2c6fb0; cursor: pointer;
+  }
+  #installBtn:active { background: #f0f5fb; }
+  .legal-note {
+    margin-top: 14px; padding: 12px 14px;
+    background: #fbfbfc; border: 1px solid #eceef2; border-radius: 8px;
+    font-size: 12px; color: #7b8490; line-height: 1.75;
+  }
+  .legal-note .t { display: block; margin-bottom: 4px; font-size: 12.5px; font-weight: 600; color: #5b6572; }
 
   /* ===== 左側欄 ===== */
   #sidebar {
@@ -441,10 +553,12 @@ def generate_html(cards, articles, fetched_at):
     <button type="button" id="gateBtn">進入</button>
     <div class="gate-err" id="gateErr"></div>
     <div class="gate-hint" id="gateHint" style="display:none">此裝置已記住驗證狀態。</div>
+    <div class="gate-legal">本頁為個人自用。內容（文字與圖片）版權屬澳門日報及其原作者所有，僅供本人閱讀，不作轉載或公開傳播。</div>
   </div>
 </div>
 
 <div id="sidebar">
+  <button id="installBtn" type="button">＋ 加到手機主畫面</button>
 """)
 
     label = "更新時間 " + html.escape(fetched_at) + "（每 4 小時自動更新）"
@@ -476,6 +590,15 @@ def generate_html(cards, articles, fetched_at):
         parts.append('  </div>')
         parts.append('</div>')
 
+    parts.append(
+        '<div class="legal-note">'
+        '<span class="t">版權與使用聲明</span>'
+        '本頁由本人自行建立，僅供個人閱讀。澳門日報官方手機應用程式的閱讀體驗不便，故以自建頁面方式瀏覽同一批公開內容，'
+        '不對原文作任何改寫或演繹。頁內所有新聞文字、圖片之版權均屬澳門日報及其原作者所有，本頁不主張任何權利，'
+        '亦不用於轉載、公開傳播或商業用途。如權利人認為不妥，請告知，本人將即時停止抓取並移除頁面。'
+        '請勿分享本頁網址或驗證碼。'
+        '</div>'
+    )
     parts.append('</div>\n<div id="content">')
     parts.append('<div class="placeholder">← 點擊左側新聞查看內容</div>')
     parts.append('</div>\n')
@@ -524,6 +647,34 @@ document.getElementById('gatePwd').addEventListener('keydown', function (e) {
     var box = document.getElementById('gatePwd');
     if (box) box.focus();
   }
+})();
+
+// ===== 安裝到主畫面（PWA）=====
+(function initPWA() {
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', function () {
+      navigator.serviceWorker.register('sw.js').catch(function () {});
+    });
+  }
+  var deferred = null;
+  var btn = document.getElementById('installBtn');
+  var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+                   window.navigator.standalone;
+  if (btn && standalone) btn.style.display = 'none';
+  window.addEventListener('beforeinstallprompt', function (e) {
+    e.preventDefault();
+    deferred = e;
+    if (btn) btn.style.display = 'flex';
+  });
+  if (btn) btn.addEventListener('click', function () {
+    if (deferred) {
+      deferred.prompt();
+      deferred = null;
+      btn.style.display = 'none';
+    } else {
+      alert('iOS：用 Safari 打開本頁，按「分享」→「加到主畫面」。\\nAndroid：瀏覽器右上角選單 →「安裝應用程式」或「加到主畫面」。');
+    }
+  });
 })();
 
 // ===== 斷點判斷（與 CSS media query 一致） =====
@@ -682,6 +833,8 @@ def main():
     html_output = generate_html(cards, articles, fetched_at)
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         f.write(html_output)
+
+    write_pwa_assets()
 
     print(f"\n完成！")
     print(f"  頁面: {OUTPUT_FILE}")

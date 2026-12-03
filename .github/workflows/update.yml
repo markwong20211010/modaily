@@ -30,7 +30,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install deps
-        run: pip install requests beautifulsoup4
+        run: pip install requests beautifulsoup4 pillow
 
       - name: Restore cache (article cache + images)
         uses: actions/cache@v4
