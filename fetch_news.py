@@ -8,6 +8,14 @@ import os
 import re
 import hashlib
 from collections import OrderedDict
+from datetime import datetime, timedelta, timezone
+
+# 澳門時間（UTC+8）：GitHub Actions runner 預設為 UTC，顯示需手動換算
+TZ_MACAU = timezone(timedelta(hours=8))
+
+
+def now_macau(fmt="%Y-%m-%d %H:%M"):
+    return datetime.now(timezone.utc).astimezone(TZ_MACAU).strftime(fmt)
 
 BASE_URL = "https://www.modaily.cn"
 
@@ -658,10 +666,10 @@ def main():
           f"跳過 {STATS['images_skipped']} 張，"
           f"失敗 {STATS['failed_images']} 張")
 
-    fetched_at = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    fetched_at = now_macau()
 
     data = {
-        "fetched_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "fetched_at": now_macau("%Y-%m-%d %H:%M:%S"),
         "source": f"{BASE_URL}/col5.html",
         "count": len(cards),
         "cards": cards,
