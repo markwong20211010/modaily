@@ -660,7 +660,11 @@ document.getElementById('gatePwd').addEventListener('keydown', function (e) {
   var btn = document.getElementById('installBtn');
   var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
                    window.navigator.standalone;
+  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (btn && standalone) btn.style.display = 'none';
+  // iOS 不支援 beforeinstallprompt，直接顯示按鈕，點擊時給手動步驟
+  if (btn && !standalone && isIOS) btn.style.display = 'flex';
   window.addEventListener('beforeinstallprompt', function (e) {
     e.preventDefault();
     deferred = e;
