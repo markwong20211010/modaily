@@ -1,8 +1,5 @@
-# modaily
+本內容僅供個人非營利閱讀、技術研究與教學參考使用，版權歸原著作權人所有。使用者應遵守相關著作權法規，未經授權不得轉載、散布、修改或商用。
 
-澳門日報即時新聞的個人閱讀頁，每 4 小時自動抓取更新。
+This content is for personal non-profit reading, technical research and educational reference only. All copyrights belong to the original copyright holders. Users shall comply with relevant copyright laws and regulations. Reproduction, distribution, modification or commercial use without authorization is prohibited.
 
-- 頁面: https://markwong20211010.github.io/modaily/
-- 抓取腳本: `fetch_news.py`
-- 定時任務: `.github/workflows/update.yml`（UTC 0/4/8/12/16/20，對應澳門時間 08/12/16/20/00/04）
-- 生成物 (`site/`、`data/`) 不進版本庫，由 Actions 快取保存文章與圖片
+Este conteúdo destina-se apenas à leitura pessoal sem fins lucrativos, investigação técnica e referência educacional. Todos os direitos de autor pertencem aos respetivos titulares. O utilizador deve cumprir as leis e regulamentos de direitos de autor aplicáveis. É proibida a reprodução, distribuição, alteração ou utilização comercial sem autorização.

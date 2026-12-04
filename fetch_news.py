@@ -1,4 +1,5 @@
 import requests
+from datetime import datetime, timedelta, timezone
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin
 import html
@@ -7,15 +8,9 @@ import time
 import os
 import re
 import hashlib
+import zlib
+import struct
 from collections import OrderedDict
-from datetime import datetime, timedelta, timezone
-
-# 澳門時間（UTC+8）：GitHub Actions runner 預設為 UTC，顯示需手動換算
-TZ_MACAU = timezone(timedelta(hours=8))
-
-
-def now_macau(fmt="%Y-%m-%d %H:%M"):
-    return datetime.now(timezone.utc).astimezone(TZ_MACAU).strftime(fmt)
 
 BASE_URL = "https://www.modaily.cn"
 
@@ -24,10 +19,6 @@ try:
 except NameError:
     SCRIPT_DIR = os.getcwd()
 
-# ===== 輸出結構（供 GitHub Pages 發佈）=====
-# site/index.html        <- 頁面
-# site/data/images/*     <- 圖片
-# data/news_data.json    <- 快取（保留已抓文章，避免重複抓取）
 OUT_DIR = os.path.join(SCRIPT_DIR, "site")
 DATA_DIR = os.path.join(SCRIPT_DIR, "data")
 IMAGES_DIR = os.path.join(OUT_DIR, "data", "images")
@@ -35,15 +26,16 @@ OUTPUT_FILE = os.path.join(OUT_DIR, "index.html")
 DATA_FILE = os.path.join(DATA_DIR, "news_data.json")
 IMAGE_REL_PREFIX = "data/images/"
 
-os.makedirs(IMAGES_DIR, exist_ok=True)
-os.makedirs(DATA_DIR, exist_ok=True)
+HTML_NAME = os.path.basename(OUTPUT_FILE)
+MANIFEST_NAME = "manifest.json"
 
-FORCE_REFRESH = os.environ.get("FORCE_REFRESH", "0") == "1"
+os.makedirs(IMAGES_DIR, exist_ok=True)
+os.makedirs(OUT_DIR, exist_ok=True)
+
+FORCE_REFRESH = False
 STOP_ON_NO_NEW_PAGE = False
 SLEEP_BETWEEN_PAGES = 0.5
 SLEEP_BETWEEN_ARTICLES = 0.2
-# 0 = 抓全部頁；測試時可設上限
-MAX_PAGES = int(os.environ.get("MAX_PAGES", "0") or 0)
 
 STATS = {"new_articles": 0, "reused_articles": 0,
          "images_downloaded": 0, "images_skipped": 0,
@@ -115,8 +107,6 @@ def fetch_all_cards(cache_keys):
     first_html = fetch(f"{BASE_URL}/col5.html")
     all_cards = extract_cards(first_html)
     max_page = get_max_page(first_html)
-    if MAX_PAGES:
-        max_page = min(max_page, MAX_PAGES)
 
     seen = {c["link"] for c in all_cards}
     new_on_first = sum(1 for c in all_cards if c["link"] not in cache_keys)
@@ -253,250 +243,327 @@ def group_cards_by_month(cards):
     return groups
 
 
-def write_pwa_assets():
-    """生成 manifest、Service Worker 與主畫面圖示，令頁面可安裝到手機。"""
+# ================= PWA：圖標 / manifest / service worker =================
+def _png_chunk(typ, data):
+    c = struct.pack(">I", len(data)) + typ + data
+    c += struct.pack(">I", zlib.crc32(typ + data) & 0xFFFFFFFF)
+    return c
+
+
+def make_icon_png(size, path):
+    lines = [
+        ((0.28, 0.72), (0.28, 0.30)),
+        ((0.28, 0.30), (0.50, 0.58)),
+        ((0.50, 0.58), (0.72, 0.30)),
+        ((0.72, 0.30), (0.72, 0.72)),
+    ]
+    stroke = 0.09
+    radius = 0.20
+    bg = (30, 58, 95)
+    fg = (255, 255, 255)
+
+    def dist_to_seg(px, py, x1, y1, x2, y2):
+        dx, dy = x2 - x1, y2 - y1
+        if dx == 0 and dy == 0:
+            return ((px - x1) ** 2 + (py - y1) ** 2) ** 0.5
+        t = ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)
+        t = max(0.0, min(1.0, t))
+        nx, ny = x1 + t * dx, y1 + t * dy
+        return ((px - nx) ** 2 + (py - ny) ** 2) ** 0.5
+
+    def inside_rounded(nx, ny):
+        r = radius
+        if nx < r and ny < r:
+            return (nx - r) ** 2 + (ny - r) ** 2 <= r * r
+        if nx > 1 - r and ny < r:
+            return (nx - (1 - r)) ** 2 + (ny - r) ** 2 <= r * r
+        if nx < r and ny > 1 - r:
+            return (nx - r) ** 2 + (ny - (1 - r)) ** 2 <= r * r
+        if nx > 1 - r and ny > 1 - r:
+            return (nx - (1 - r)) ** 2 + (ny - (1 - r)) ** 2 <= r * r
+        return True
+
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            nx = (x + 0.5) / size
+            ny = (y + 0.5) / size
+            if not inside_rounded(nx, ny):
+                raw.extend((0, 0, 0, 0))
+                continue
+            d = min(dist_to_seg(nx, ny, *l[0], *l[1]) for l in lines)
+            if d <= stroke / 2:
+                raw.extend((fg[0], fg[1], fg[2], 255))
+            else:
+                raw.extend((bg[0], bg[1], bg[2], 255))
+
+    compressed = zlib.compress(bytes(raw), 9)
+    png = b"\x89PNG\r\n\x1a\n"
+    png += _png_chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+    png += _png_chunk(b"IDAT", compressed)
+    png += _png_chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+
+
+def generate_pwa_files():
+    print("檢查 PWA 資源...")
+    for size, name in [(192, "icon-192.png"), (512, "icon-512.png")]:
+        p = os.path.join(OUT_DIR, name)
+        if not os.path.exists(p):
+            print(f"  生成圖標 {name} ({size}x{size})")
+            make_icon_png(size, p)
+
+    manifest_path = os.path.join(OUT_DIR, MANIFEST_NAME)
     manifest = {
-        "name": "澳門日報即時新聞（個人版）",
+        "name": "澳門日報即時新聞",
         "short_name": "即時新聞",
-        "description": "個人自用閱讀頁；內容版權屬澳門日報及其原作者所有。",
-        "start_url": "./",
+        "description": "澳門日報即時新聞離線閱讀",
+        "start_url": "./" + HTML_NAME,
         "scope": "./",
         "display": "standalone",
-        "background_color": "#fafafa",
-        "theme_color": "#2c6fb0",
+        "orientation": "portrait-primary",
+        "background_color": "#ffffff",
+        "theme_color": "#1e3a5f",
+        "lang": "zh-Hant",
         "icons": [
-            {"src": "icons/icon-192.png", "sizes": "192x192",
-             "type": "image/png", "purpose": "any maskable"},
-            {"src": "icons/icon-512.png", "sizes": "512x512",
-             "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable"},
         ],
     }
-    with open(os.path.join(OUT_DIR, "manifest.webmanifest"), "w", encoding="utf-8") as f:
+    with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, ensure_ascii=False, indent=2)
+    print(f"  寫入 {MANIFEST_NAME}")
 
-    sw = """// 網絡優先：有新內容就更新，斷網時回退快取
-const CACHE = 'modaily-v1';
+    sw_path = os.path.join(OUT_DIR, "sw.js")
+    sw_content = """const CACHE = 'modaily-v1';
+const ASSETS = ['./%s', './icon-192.png', './icon-512.png', './%s'];
 
-self.addEventListener('install', () => self.skipWaiting());
-
-self.addEventListener('activate', (e) => {
+self.addEventListener('install', function (e) {
   e.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))
-    ).then(() => self.clients.claim())
+    caches.open(CACHE).then(function (c) {
+      return c.addAll(ASSETS).catch(function () {});
+    }).then(function () { return self.skipWaiting(); })
   );
 });
 
-self.addEventListener('fetch', (e) => {
+self.addEventListener('activate', function (e) {
+  e.waitUntil(
+    caches.keys().then(function (keys) {
+      return Promise.all(keys.filter(function (k) { return k !== CACHE; })
+        .map(function (k) { return caches.delete(k); }));
+    }).then(function () { return self.clients.claim(); })
+  );
+});
+
+self.addEventListener('fetch', function (e) {
   if (e.request.method !== 'GET') return;
-  e.respondWith(
-    fetch(e.request)
-      .then((res) => {
-        const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
-        return res;
-      })
-      .catch(() => caches.match(e.request))
-  );
+  if (e.request.mode === 'navigate') {
+    e.respondWith(
+      fetch(e.request).then(function (r) {
+        var clone = r.clone();
+        caches.open(CACHE).then(function (c) { c.put(e.request, clone).catch(function(){}); });
+        return r;
+      }).catch(function () { return caches.match(e.request); })
+    );
+  } else {
+    e.respondWith(
+      caches.match(e.request).then(function (r) { return r || fetch(e.request); })
+    );
+  }
 });
-"""
-    with open(os.path.join(OUT_DIR, "sw.js"), "w", encoding="utf-8") as f:
-        f.write(sw)
-
-    icons_dir = os.path.join(OUT_DIR, "icons")
-    os.makedirs(icons_dir, exist_ok=True)
-    try:
-        from PIL import Image, ImageDraw
-
-        def make_icon(size, path):
-            img = Image.new("RGB", (size, size), "#2c6fb0")
-            d = ImageDraw.Draw(img)
-            s = size / 512.0
-            pad = int(92 * s)
-            top, bottom = int(118 * s), size - int(118 * s)
-            d.rounded_rectangle((pad, top, size - pad, bottom),
-                                radius=int(26 * s), fill="#ffffff")
-            # 報頭色塊
-            d.rounded_rectangle((pad + int(22 * s), top + int(22 * s),
-                                 size - pad - int(22 * s), top + int(52 * s)),
-                                radius=int(9 * s), fill="#2c6fb0")
-            # 內文線條
-            line_x2 = size - pad - int(22 * s)
-            for i in range(4):
-                y = top + int(74 * s) + i * int(36 * s)
-                x2 = line_x2 - (int(56 * s) if i == 3 else 0)
-                d.rounded_rectangle((pad + int(22 * s), y, x2, y + int(13 * s)),
-                                    radius=int(6 * s), fill="#c9d6e4")
-            img.save(path, "PNG")
-
-        make_icon(512, os.path.join(icons_dir, "icon-512.png"))
-        make_icon(192, os.path.join(icons_dir, "icon-192.png"))
-        make_icon(180, os.path.join(icons_dir, "apple-touch-icon.png"))
-        print("主畫面圖示已生成")
-    except Exception as e:
-        print(f"圖示生成失敗（略過，頁面仍可安裝但無圖示）: {e}")
+""" % (HTML_NAME, MANIFEST_NAME)
+    with open(sw_path, "w", encoding="utf-8") as f:
+        f.write(sw_content)
+    print("  寫入 sw.js")
+# ================= PWA 資源生成結束 =================
 
 
-def generate_html(cards, articles, fetched_at):
+def generate_html(cards, articles):
     groups = group_cards_by_month(cards)
 
     parts = []
-    parts.append("""<!DOCTYPE html>
+    parts.append(f"""<!DOCTYPE html>
 <html lang="zh-Hant">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <title>即時新聞 - 澳門日報</title>
-<meta name="description" content="個人自用閱讀頁；內容版權屬澳門日報及其原作者所有。">
-<meta name="theme-color" content="#2c6fb0">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
-<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+
+<!-- ===== 門禁：早期檢測，已驗證則不渲染覆蓋層 ===== -->
+<script>
+(function(){{
+  try {{
+    var until = localStorage.getItem('modaily_gate_until');
+    if (until && Date.now() < parseInt(until, 10)) {{
+      document.documentElement.classList.add('gate-ok');
+    }}
+  }} catch(e){{}}
+}})();
+</script>
+
+<!-- ===== favicon / PWA ===== -->
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="{MANIFEST_NAME}">
+<meta name="theme-color" content="#1e3a5f">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="即時新聞">
+
 <style>
-  * { box-sizing: border-box; }
-  body {
+  * {{ box-sizing: border-box; }}
+  body {{
     margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft JhengHei", sans-serif;
     display: flex; height: 100vh; background: #fafafa;
-  }
-  body.locked { overflow: hidden; }
-  body.locked > #sidebar, body.locked > #content, body.locked > #goTopBtn { display: none; }
+  }}
 
-  /* ===== 驗證碼門 ===== */
-  #gate {
-    position: fixed; inset: 0; z-index: 3000;
-    display: none; align-items: center; justify-content: center;
-    background: #fafafa; padding: 20px;
-  }
-  body.locked #gate { display: flex; }
-  .gate-card {
-    width: 100%; max-width: 340px;
-    background: #fff; border: 1px solid #e3e6ea; border-radius: 14px;
-    padding: 26px 24px; box-shadow: 0 12px 40px rgba(20,30,50,.12);
-  }
-  .gate-card h2 { margin: 0 0 6px; font-size: 17px; color: #1f2733; }
-  .gate-card p { margin: 0 0 16px; font-size: 13px; color: #6b7480; line-height: 1.6; }
-  .gate-card input {
-    width: 100%; padding: 11px 12px; font-size: 15px; font-family: inherit;
-    border: 1px solid #d9dde3; border-radius: 9px; margin-bottom: 11px;
-  }
-  .gate-card input:focus { outline: none; border-color: #2c6fb0; }
-  .gate-card button {
-    width: 100%; padding: 11px; font-size: 14.5px; font-family: inherit;
-    color: #fff; background: #2c6fb0; border: 0; border-radius: 9px; cursor: pointer;
-  }
-  .gate-card button:active { background: #245a92; }
-  .gate-err { min-height: 18px; margin-top: 9px; font-size: 12.5px; color: #b8342a; }
-  .gate-hint { margin-top: 12px; font-size: 12px; color: #8a9099; line-height: 1.6; }
-  .gate-legal {
-    margin-top: 14px; padding-top: 12px; border-top: 1px solid #eef0f3;
-    font-size: 11.5px; color: #9299a3; line-height: 1.65;
-  }
+  /* ===== 門禁 ===== */
+  html.gate-ok #gateOverlay {{ display: none; }}
+  html.gate-locked, body.gate-locked {{ overflow: hidden; }}
 
-  /* ===== 安裝到主畫面 ===== */
-  #installBtn {
-    display: none; width: 100%; align-items: center; justify-content: center; gap: 6px;
-    margin-bottom: 8px; padding: 10px 12px;
-    border: 1px solid #d9dde3; background: #fff; border-radius: 8px;
-    font-size: 13px; font-family: inherit; color: #2c6fb0; cursor: pointer;
-  }
-  #installBtn:active { background: #f0f5fb; }
-  .legal-note {
-    margin-top: 14px; padding: 12px 14px;
-    background: #fbfbfc; border: 1px solid #eceef2; border-radius: 8px;
-    font-size: 12px; color: #7b8490; line-height: 1.75;
-  }
-  .legal-note .t { display: block; margin-bottom: 4px; font-size: 12.5px; font-weight: 600; color: #5b6572; }
+  #gateOverlay {{
+    position: fixed; inset: 0; z-index: 9999;
+    background: #f5f5f5;
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px;
+    transition: opacity 0.3s, visibility 0.3s;
+  }}
+  #gateOverlay.hidden {{
+    opacity: 0; visibility: hidden; pointer-events: none;
+  }}
+  .gate-card {{
+    background: #fff; border-radius: 16px; padding: 32px 28px;
+    width: 100%; max-width: 380px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+    text-align: center;
+  }}
+  .gate-card h2 {{ margin: 0 0 8px; font-size: 22px; color: #1a1a1a; }}
+  .gate-hint {{ margin: 0 0 20px; font-size: 14px; color: #888; }}
+  .gate-card input {{
+    width: 100%; padding: 14px 16px; font-size: 18px;
+    border: 1px solid #ddd; border-radius: 10px; outline: none;
+    margin-bottom: 8px; text-align: center;
+    letter-spacing: 2px;
+  }}
+  .gate-card input:focus {{
+    border-color: #1e3a5f;
+    box-shadow: 0 0 0 3px rgba(30, 58, 95, 0.15);
+  }}
+  .gate-error {{
+    color: #d32f2f; font-size: 14px;
+    min-height: 20px; margin-bottom: 12px;
+  }}
+  #gateBtn {{
+    width: 100%; padding: 14px; font-size: 17px; font-weight: 600;
+    background: #1e3a5f; color: #fff;
+    border: none; border-radius: 10px;
+    cursor: pointer; transition: background 0.15s;
+  }}
+  #gateBtn:hover {{ background: #2a5298; }}
+  #gateBtn:active {{ background: #16304d; }}
 
   /* ===== 左側欄 ===== */
-  #sidebar {
+  #sidebar {{
     width: 420px; min-width: 360px; overflow-y: auto;
     background: #fff; border-right: 1px solid #e0e0e0;
     padding: 10px;
-  }
-  #updateBar {
-    display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; padding: 8px 12px; margin-bottom: 8px;
-    font-size: 12.5px; color: #7b8490;
-    background: #f7f8fa; border-radius: 8px;
-  }
-  #updateBar a { color: #2c6fb0; text-decoration: none; }
-  #updateBar a:hover { text-decoration: underline; }
+  }}
+  #sheetHeader {{ display: none; }}
 
-  .month-group { margin-bottom: 8px; }
-  .month-header {
+  .month-group {{ margin-bottom: 8px; }}
+  .month-header {{
     display: flex; align-items: center; justify-content: space-between;
     padding: 12px 14px;
     font-size: 16.25px; font-weight: 600; color: #444;
     background: #f3f4f6; border-radius: 8px;
     cursor: pointer; user-select: none;
     transition: background 0.15s;
-  }
-  .month-header:hover { background: #e9ebee; }
-  .month-header .left { display: flex; align-items: center; gap: 10px; }
-  .month-header .count {
+  }}
+  .month-header:hover {{ background: #e9ebee; }}
+  .month-header .left {{ display: flex; align-items: center; gap: 10px; }}
+  .month-header .count {{
     font-weight: 400; font-size: 13.75px; color: #888;
     background: #fff; padding: 2px 9px; border-radius: 12px;
-  }
-  .month-header .arrow {
+  }}
+  .month-header .arrow {{
     font-size: 12.5px; color: #999;
     transition: transform 0.2s;
     transform: rotate(0deg);
-  }
-  .month-group.open .month-header .arrow { transform: rotate(90deg); }
-  .month-body { display: none; padding-top: 5px; }
-  .month-group.open .month-body { display: block; }
+  }}
+  .month-group.open .month-header .arrow {{ transform: rotate(90deg); }}
+  .month-body {{ display: none; padding-top: 5px; }}
+  .month-group.open .month-body {{ display: block; }}
 
-  .card {
+  .card {{
     display: flex; align-items: center; padding: 12px;
     border-bottom: 1px solid #f0f0f0; cursor: pointer;
     border-radius: 8px; transition: background 0.15s;
-  }
-  .card:hover { background: #f5f5f5; }
-  .card.active { background: #e8f0fe; }
-  .card img {
+  }}
+  .card:hover {{ background: #f5f5f5; }}
+  .card.active {{ background: #e8f0fe; }}
+  .card img {{
     width: 112px; height: 80px; object-fit: cover;
     margin-right: 15px; border-radius: 5px;
     flex-shrink: 0; background: #eee;
-  }
-  .card-title {
+  }}
+  .card-title {{
     font-size: 17.5px; line-height: 1.45; color: #222;
     overflow: hidden; display: -webkit-box;
     -webkit-line-clamp: 3; -webkit-box-orient: vertical;
-  }
-  .card-time { font-size: 13.75px; color: #999; margin-top: 5px; }
+  }}
+  .card-time {{ font-size: 13.75px; color: #999; margin-top: 5px; }}
 
   /* ===== 右側內容 ===== */
-  #content {
+  #content {{
     flex: 1; overflow-y: auto; padding: 0px 0px; background: #fff;
-  }
-  #content .article-title {
+  }}
+  #content .article-title {{
     max-width: 100%; margin: 0 auto 10px; padding: 15px 20px;
     font-size: 32.5px; line-height: 1.35; color: #1a1a1a;
     position: sticky; top: 0; background: #fff; z-index: 1000;
-  }
-  #content .article-time {
+  }}
+  #content .article-time {{
     max-width: 100%; margin: 0 auto 35px;
     font-size: 16.25px; color: #999;
     padding: 0px 20px;
-  }
-  #content .article-body {
+  }}
+  #content .article-body {{
     max-width: 100%; margin: 10px auto; padding: 0 20px;
     line-height: 1.8; font-size: 20px; color: #333;
-  }
-  #content .article-body img {
+  }}
+  #content .article-body img {{
     max-width: 100%; height: auto; display: block;
     margin: 25px auto; border-radius: 8px;
-  }
-  #content .article-body p { margin: 0 0 20px; }
-  .placeholder { color: #aaa; text-align: center; margin-top: 150px; font-size: 18.75px; }
+  }}
+  #content .article-body p {{ margin: 0 0 20px; }}
 
-  /* ===== GoTop 按鈕 ===== */
-  #goTopBtn {
+  /* ===== 文章底部：原文連結 + 三語免責聲明 ===== */
+  #content .article-footer {{
+    max-width: 100%; margin: 30px auto 50px; padding: 0 20px;
+  }}
+  #content .article-source {{
+    font-size: 16.25px; line-height: 1.6; color: #555;
+    margin: 0 0 20px; word-break: break-all;
+  }}
+  #content .article-source a {{
+    color: #1e3a5f; text-decoration: underline;
+  }}
+  #content .article-source a:hover {{ color: #2a5298; }}
+
+  #content .article-disclaimer {{
+    font-size: 14px; line-height: 1.7; color: #999;
+    border-top: 1px solid #eee; padding-top: 16px; margin: 0;
+  }}
+  #content .article-disclaimer p {{ margin: 0; }}
+
+  .placeholder {{ color: #aaa; text-align: center; margin-top: 150px; font-size: 18.75px; }}
+
+  /* ===== GoTop ===== */
+  #goTopBtn {{
     position: fixed; right: 24px; bottom: 24px;
     width: 52px; height: 52px;
     border-radius: 50%; border: none;
@@ -507,80 +574,160 @@ def generate_html(cards, articles, fetched_at):
     opacity: 0; visibility: hidden;
     transition: opacity 0.2s, visibility 0.2s, background 0.15s, transform 0.15s;
     z-index: 2000;
-  }
-  #goTopBtn.visible { opacity: 1; visibility: visible; }
-  #goTopBtn:hover { background: #222; transform: translateY(-2px); }
-  #goTopBtn:active { transform: translateY(0); }
+  }}
+  #goTopBtn.visible {{ opacity: 1; visibility: visible; }}
+  #goTopBtn:hover {{ background: #222; transform: translateY(-2px); }}
+  #goTopBtn:active {{ transform: translateY(0); }}
 
-  /* ===== Mobile：content 上、menu 下 ===== */
-  @media (max-width: 900px) {
-    body {
+  /* ===== PWA 安裝按鈕 ===== */
+  #installBtn {{
+    position: fixed; top: 16px; right: 16px;
+    display: none;
+    align-items: center; gap: 6px;
+    padding: 10px 18px;
+    border-radius: 24px;
+    background: #1e3a5f; color: #fff;
+    border: none; cursor: pointer;
+    font-size: 15px; font-weight: 600;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
+    z-index: 2200;
+    transition: background 0.15s, transform 0.15s;
+  }}
+  #installBtn.show {{ display: inline-flex; }}
+  #installBtn:hover {{ background: #2a5298; transform: translateY(-1px); }}
+  #installBtn:active {{ transform: translateY(0); }}
+
+  /* ===== Bottom Sheet ===== */
+  #menuBtn {{ display: none; }}
+  #sheetBackdrop {{
+    position: fixed; inset: 0;
+    background: rgba(0, 0, 0, 0.4);
+    opacity: 0; visibility: hidden;
+    transition: opacity 0.3s, visibility 0.3s;
+    z-index: 2400;
+  }}
+  #sheetBackdrop.visible {{ opacity: 1; visibility: visible; }}
+
+  /* ===== Mobile ===== */
+  @media (max-width: 900px) {{
+    body {{
       flex-direction: column;
       height: auto;
       min-height: 100vh;
-    }
-    #sidebar {
-      order: 2;
-      width: 100%;
-      min-width: 0;
-      overflow-y: visible;
-      border-right: none;
-      border-top: 1px solid #e0e0e0;
-      padding: 10px;
-    }
-    #content {
+    }}
+    #content {{
       order: 1;
       flex: none;
+      width: 100%;
       overflow-y: visible;
-      min-height: 50vh;
-    }
-    #content .article-title { padding: 15px 16px; }
-    #content .article-time  { padding: 0 16px; }
-    #content .article-body  { padding: 0 16px; }
+      min-height: 100vh;
+      padding-bottom: 90px;
+    }}
+    #content .article-title {{ padding: 15px 16px; }}
+    #content .article-time  {{ padding: 0 16px; }}
+    #content .article-body  {{ padding: 0 16px; }}
+    #content .article-footer {{ padding: 0 16px; }}
 
-    #goTopBtn { right: 15px; bottom: 15px; width: 48px; height: 48px; font-size: 22px; }
-    body.locked { overflow: auto; }
-  }
+    #sidebar {{
+      position: fixed;
+      left: 0; right: 0; bottom: 0; top: auto;
+      width: 100%; min-width: 0;
+      height: 80vh; max-height: 80vh;
+      overflow-y: auto;
+      background: #fff;
+      border-right: none;
+      border-top: 1px solid #e0e0e0;
+      border-radius: 16px 16px 0 0;
+      box-shadow: 0 -6px 28px rgba(0, 0, 0, 0.18);
+      padding: 0;
+      transform: translateY(100%);
+      transition: transform 0.3s ease;
+      z-index: 2500;
+      -webkit-overflow-scrolling: touch;
+    }}
+    #sidebar.sheet-open {{ transform: translateY(0); }}
+
+    #sheetHeader {{
+      display: flex; align-items: center; justify-content: space-between;
+      position: sticky; top: 0;
+      padding: 12px 16px;
+      background: #fff;
+      border-bottom: 1px solid #eee;
+      z-index: 100;
+      border-radius: 16px 16px 0 0;
+    }}
+    #sheetHeader .title {{ font-weight: 600; font-size: 16.25px; color: #333; }}
+    #sheetClose {{
+      border: none; background: #f0f0f0; color: #666;
+      width: 32px; height: 32px; border-radius: 50%;
+      font-size: 16px; cursor: pointer; line-height: 1;
+    }}
+    #sheetClose:hover {{ background: #e0e0e0; }}
+
+    #sheetContent {{ padding: 10px; }}
+
+    #menuBtn {{
+      display: block;
+      position: fixed;
+      left: 50%; bottom: 20px;
+      transform: translateX(-50%);
+      padding: 14px 26px;
+      border-radius: 30px;
+      background: #222; color: #fff;
+      border: none;
+      font-size: 16.25px; font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+      z-index: 2300;
+      white-space: nowrap;
+    }}
+    #menuBtn:active {{ background: #000; }}
+
+    body.sheet-active {{ overflow: hidden; }}
+    body.sheet-active #menuBtn {{ display: none; }}
+    body.sheet-active #goTopBtn.visible {{ opacity: 0; visibility: hidden; }}
+
+    #goTopBtn {{ right: 15px; bottom: 15px; width: 48px; height: 48px; font-size: 22px; }}
+
+    #installBtn {{ top: 10px; right: 10px; padding: 8px 14px; font-size: 14px; }}
+  }}
 </style>
 </head>
-<body class="locked">
+<body>
 
-<div id="gate">
+<!-- ===== 門禁覆蓋層 ===== -->
+<div id="gateOverlay">
   <div class="gate-card">
-    <h2>私人新聞本</h2>
-    <p>此頁僅供本人閱讀，請輸入驗證碼進入。</p>
-    <input type="password" id="gatePwd" placeholder="請輸入驗證碼" autocomplete="off" inputmode="text">
-    <button type="button" id="gateBtn">進入</button>
-    <div class="gate-err" id="gateErr"></div>
-    <div class="gate-hint" id="gateHint" style="display:none">此裝置已記住驗證狀態。</div>
-    <div class="gate-legal">本頁為個人自用。內容（文字與圖片）版權屬澳門日報及其原作者所有，僅供本人閱讀，不作轉載或公開傳播。</div>
+    <h2>請輸入密碼</h2>
+    <p class="gate-hint">驗證後此設備 7 天內免輸入</p>
+    <input type="password" id="gateInput" placeholder="密碼" autocomplete="current-password">
+    <div id="gateError" class="gate-error"></div>
+    <button id="gateBtn" onclick="checkGate()">進入</button>
   </div>
 </div>
 
 <div id="sidebar">
-  <button id="installBtn" type="button">＋ 加到手機主畫面</button>
+  <div id="sheetHeader">
+    <span class="title">新聞菜單</span>
+    <button id="sheetClose" onclick="closeSheet()" aria-label="關閉">✕</button>
+  </div>
+  <div id="sheetContent">
 """)
 
-    label = "更新時間 " + html.escape(fetched_at) + "（每 4 小時自動更新）"
-    parts.append(
-        f'  <div id="updateBar"><span>{label}</span>'
-        f'<a href="javascript:location.reload()">重整</a></div>\n'
-    )
-
     for key, group in groups.items():
-        mlabel = group["label"]
+        label = group["label"]
         items = group["items"]
         parts.append(f'<div class="month-group" data-month="{key}">')
         parts.append(
             f'  <div class="month-header" onclick="toggleMonth(this)">'
-            f'<span class="left"><span>{html.escape(mlabel)}</span>'
+            f'<span class="left"><span>{html.escape(label)}</span>'
             f'<span class="count">{len(items)}</span></span>'
             f'<span class="arrow">▶</span>'
             f'  </div>'
         )
         parts.append('  <div class="month-body">')
         for idx, card in items:
-            parts.append(f'    <div class="card" data-index="{idx}" onclick="showArticle({idx})">')
+            parts.append(f'    <div class="card" data-index="{idx}" data-link="{html.escape(card["link"])}" onclick="showArticle({idx})">')
             parts.append(f'      <img src="{html.escape(card["image"])}" alt="" loading="lazy">')
             parts.append('      <div>')
             parts.append(f'        <div class="card-title">{html.escape(card["title"])}</div>')
@@ -590,106 +737,113 @@ def generate_html(cards, articles, fetched_at):
         parts.append('  </div>')
         parts.append('</div>')
 
-    parts.append(
-        '<div class="legal-note">'
-        '<span class="t">版權與使用聲明</span>'
-        '本頁由本人自行建立，僅供個人閱讀。澳門日報官方手機應用程式的閱讀體驗不便，故以自建頁面方式瀏覽同一批公開內容，'
-        '不對原文作任何改寫或演繹。頁內所有新聞文字、圖片之版權均屬澳門日報及其原作者所有，本頁不主張任何權利，'
-        '亦不用於轉載、公開傳播或商業用途。如權利人認為不妥，請告知，本人將即時停止抓取並移除頁面。'
-        '請勿分享本頁網址或驗證碼。'
-        '</div>'
-    )
-    parts.append('</div>\n<div id="content">')
+    parts.append('  </div>\n</div>\n<div id="content">')
     parts.append('<div class="placeholder">← 點擊左側新聞查看內容</div>')
     parts.append('</div>\n')
+
+    parts.append('<div id="sheetBackdrop" onclick="closeSheet()"></div>\n')
+    parts.append('<button id="menuBtn" onclick="openSheet()" aria-label="打開新聞菜單">☰ 新聞菜單</button>\n')
     parts.append('<button id="goTopBtn" onclick="goTop()" title="回到頂部" aria-label="回到頂部">↑</button>\n')
+    parts.append('<button id="installBtn" onclick="installPWA()" title="安裝到桌面" aria-label="安裝到桌面">⬇ 安裝</button>\n')
 
     articles_json = json.dumps(articles, ensure_ascii=False).replace("</", "<\\/")
     parts.append(f"<script>\nvar articles = {articles_json};\n")
-
     parts.append("""
-// ===== 驗證碼門（本裝置記住，下次免輸入）=====
-var AUTH_KEY = 'modaily-auth-v1';
-var ACCESS_CODE = 'Ws123456';
+// ===== 門禁 =====
+var GATE_KEY = 'modaily_gate_until';
+var GATE_TTL = 7 * 24 * 60 * 60 * 1000;   // 7 天
+var _pwd = String.fromCharCode(87, 115, 49, 50, 51, 52, 53, 54); // Ws123456
 
-function unlockPage() {
-  document.body.classList.remove('locked');
-  try { localStorage.setItem(AUTH_KEY, '1'); } catch (e) {}
+function gateValid() {
+  try {
+    var until = localStorage.getItem(GATE_KEY);
+    return until && Date.now() < parseInt(until, 10);
+  } catch (e) { return false; }
 }
 
-function tryUnlock() {
-  var input = document.getElementById('gatePwd');
-  var err = document.getElementById('gateErr');
-  var v = (input.value || '').trim();
-  if (v === ACCESS_CODE) {
-    err.textContent = '';
-    unlockPage();
+function unlockGate() {
+  var overlay = document.getElementById('gateOverlay');
+  if (overlay) overlay.classList.add('hidden');
+  document.documentElement.classList.remove('gate-locked');
+  document.body.classList.remove('gate-locked');
+}
+
+function checkGate() {
+  var input = document.getElementById('gateInput');
+  var err = document.getElementById('gateError');
+  if (!input) return;
+  if (input.value === _pwd) {
+    try {
+      localStorage.setItem(GATE_KEY, String(Date.now() + GATE_TTL));
+    } catch (e) {}
+    if (err) err.textContent = '';
+    unlockGate();
   } else {
-    err.textContent = '驗證碼不正確，請再試一次。';
+    if (err) err.textContent = '密碼錯誤，請重試';
     input.value = '';
     input.focus();
   }
 }
 
-document.getElementById('gateBtn').addEventListener('click', tryUnlock);
-document.getElementById('gatePwd').addEventListener('keydown', function (e) {
-  if (e.key === 'Enter') tryUnlock();
-});
-
-(function initAuth() {
-  var cached = null;
-  try { cached = localStorage.getItem(AUTH_KEY); } catch (e) {}
-  if (cached === '1') {
-    document.body.classList.remove('locked');
+(function initGate() {
+  var overlay = document.getElementById('gateOverlay');
+  if (!overlay) return;
+  if (gateValid()) {
+    overlay.classList.add('hidden');
+    document.documentElement.classList.remove('gate-locked');
+    document.body.classList.remove('gate-locked');
   } else {
-    document.getElementById('gateHint').style.display = 'block';
-    document.getElementById('gateHint').textContent = '驗證成功後，此裝置下次會自動進入。';
-    var box = document.getElementById('gatePwd');
-    if (box) box.focus();
-  }
-})();
-
-// ===== 安裝到主畫面（PWA）=====
-(function initPWA() {
-  if ('serviceWorker' in navigator) {
-    window.addEventListener('load', function () {
-      navigator.serviceWorker.register('sw.js').catch(function () {});
-    });
-  }
-  var deferred = null;
-  var btn = document.getElementById('installBtn');
-  var standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
-                   window.navigator.standalone;
-  var isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
-              (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  if (btn && standalone) btn.style.display = 'none';
-  // iOS 不支援 beforeinstallprompt，直接顯示按鈕，點擊時給手動步驟
-  if (btn && !standalone && isIOS) btn.style.display = 'flex';
-  window.addEventListener('beforeinstallprompt', function (e) {
-    e.preventDefault();
-    deferred = e;
-    if (btn) btn.style.display = 'flex';
-  });
-  if (btn) btn.addEventListener('click', function () {
-    if (deferred) {
-      deferred.prompt();
-      deferred = null;
-      btn.style.display = 'none';
-    } else {
-      alert('iOS：用 Safari 打開本頁，按「分享」→「加到主畫面」。\\nAndroid：瀏覽器右上角選單 →「安裝應用程式」或「加到主畫面」。');
+    document.documentElement.classList.add('gate-locked');
+    document.body.classList.add('gate-locked');
+    var input = document.getElementById('gateInput');
+    if (input) {
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') checkGate();
+      });
+      setTimeout(function () { input.focus(); }, 100);
     }
-  });
+  }
 })();
 
-// ===== 斷點判斷（與 CSS media query 一致） =====
+// ===== 斷點判斷 =====
 function isMobile() { return window.innerWidth <= 900; }
 
-// ===== 手風琴切換 =====
+// ===== HTML 轉義 =====
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, function (c) {
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+  });
+}
+
+// ===== 手風琴 =====
 function toggleMonth(headerEl) {
   headerEl.parentElement.classList.toggle('open');
 }
 
-// ===== 取得目前滾動位置（desktop 看 #content，mobile 看 window） =====
+// ===== Bottom Sheet =====
+function openSheet() {
+  if (!isMobile()) return;
+  document.getElementById('sidebar').classList.add('sheet-open');
+  document.getElementById('sheetBackdrop').classList.add('visible');
+  document.body.classList.add('sheet-active');
+}
+function closeSheet() {
+  var s = document.getElementById('sidebar');
+  var b = document.getElementById('sheetBackdrop');
+  if (s) s.classList.remove('sheet-open');
+  if (b) b.classList.remove('visible');
+  document.body.classList.remove('sheet-active');
+}
+
+// ===== 切換到桌面寬度時強制關閉 sheet =====
+window.addEventListener('resize', function () {
+  if (!isMobile()) closeSheet();
+});
+window.addEventListener('orientationchange', function () {
+  if (!isMobile()) closeSheet();
+});
+
+// ===== 滾動位置 =====
 function getScrollTop() {
   if (isMobile()) {
     return window.pageYOffset || document.documentElement.scrollTop || 0;
@@ -706,14 +860,39 @@ function showArticle(index) {
   var cardEl = document.querySelector('.card[data-index="' + index + '"]');
   var titleEl = cardEl ? cardEl.querySelector('.card-title') : null;
   var timeEl  = cardEl ? cardEl.querySelector('.card-time')  : null;
+  var sourceLink = cardEl ? (cardEl.getAttribute('data-link') || '') : '';
 
   var header = '';
   if (titleEl) header += '<h1 class="article-title">' + titleEl.textContent + '</h1>';
   if (timeEl)  header += '<div class="article-time">' + timeEl.textContent + '</div>';
 
-  content.innerHTML = header + '<div class="article-body">' + articleHTML + '</div>';
+  // 文章底部：原文連結 + 三語免責聲明
+  var footer = '<div class="article-footer">';
+  if (sourceLink) {
+    footer += '<p class="article-source">原文網址：'
+            + '<a href="' + escapeHtml(sourceLink) + '" target="_blank" rel="noopener noreferrer">'
+            + escapeHtml(sourceLink)
+            + '</a></p>';
+  }
+  footer += '<div class="article-disclaimer">'
+          + '<p>本內容僅供個人非營利閱讀、技術研究與教學參考使用，版權歸原著作權人所有。'
+          + '使用者應遵守相關著作權法規，未經授權不得轉載、散布、修改或商用。</p>'
+          + '<br>'
+          + '<p>This content is for personal non-profit reading, technical research and educational reference only. '
+          + 'All copyrights belong to the original copyright holders. Users shall comply with relevant copyright laws and regulations. '
+          + 'Reproduction, distribution, modification or commercial use without authorization is prohibited.</p>'
+          + '<br>'
+          + '<p>Este conteúdo destina-se apenas à leitura pessoal sem fins lucrativos, investigação técnica e referência educacional. '
+          + 'Todos os direitos de autor pertencem aos respetivos titulares. O utilizador deve cumprir as leis e regulamentos de direitos de autor aplicáveis. '
+          + 'É proibida a reprodução, distribuição, alteração ou utilização comercial sem autorização.</p>'
+          + '</div>';
+  footer += '</div>';
+
+  content.innerHTML = header + '<div class="article-body">' + articleHTML + '</div>' + footer;
 
   if (isMobile()) {
+    var sidebar = document.getElementById('sidebar');
+    if (sidebar.classList.contains('sheet-open')) closeSheet();
     var top = content.getBoundingClientRect().top + window.pageYOffset;
     window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
   } else {
@@ -733,14 +912,12 @@ function goTop() {
     document.getElementById('content').scrollTo({ top: 0, behavior: 'smooth' });
   }
 }
-
 function updateGoTop() {
   var btn = document.getElementById('goTopBtn');
   if (!btn) return;
   if (getScrollTop() > 200) btn.classList.add('visible');
   else                      btn.classList.remove('visible');
 }
-
 (function bindScroll() {
   var c = document.getElementById('content');
   if (c) c.addEventListener('scroll', updateGoTop, { passive: true });
@@ -748,7 +925,7 @@ function updateGoTop() {
   window.addEventListener('resize', updateGoTop);
 })();
 
-// ===== 預設展開當月（找不到當月則展開最新月份） =====
+// ===== 預設展開當月 =====
 (function initMonths() {
   var now = new Date();
   var ym = now.getFullYear() + '-' + String(now.getMonth() + 1).padStart(2, '0');
@@ -762,6 +939,39 @@ function updateGoTop() {
   }
 })();
 
+// ===== PWA 安裝 =====
+var deferredPrompt = null;
+window.addEventListener('beforeinstallprompt', function (e) {
+  e.preventDefault();
+  deferredPrompt = e;
+  var btn = document.getElementById('installBtn');
+  if (btn) btn.classList.add('show');
+});
+
+function installPWA() {
+  if (!deferredPrompt) return;
+  deferredPrompt.prompt();
+  deferredPrompt.userChoice.then(function (choice) {
+    deferredPrompt = null;
+    var btn = document.getElementById('installBtn');
+    if (btn) btn.classList.remove('show');
+  });
+}
+window.addEventListener('appinstalled', function () {
+  var btn = document.getElementById('installBtn');
+  if (btn) btn.classList.remove('show');
+  deferredPrompt = null;
+});
+
+// ===== 註冊 Service Worker =====
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', function () {
+    navigator.serviceWorker.register('sw.js').catch(function (e) {
+      console.log('SW registration failed:', e);
+    });
+  });
+}
+
 // 預設顯示第一篇
 if (articles.length > 0) showArticle(0);
 </script>
@@ -769,15 +979,16 @@ if (articles.length > 0) showArticle(0);
 </html>
 """)
     return "\n".join(parts)
-
-
 def main():
     print(f"腳本目錄: {SCRIPT_DIR}")
-    print(f"輸出目錄: {OUT_DIR}\n")
+    print(f"資料目錄: {DATA_DIR}\n")
+
+    generate_pwa_files()
+    print()
 
     cache = load_cache()
     if FORCE_REFRESH:
-        print("FORCE_REFRESH=1，忽略快取，全部重抓\n")
+        print("FORCE_REFRESH=True，忽略快取，全部重抓\n")
     else:
         print(f"快取: {len(cache)} 篇已抓文章\n")
 
@@ -821,10 +1032,8 @@ def main():
           f"跳過 {STATS['images_skipped']} 張，"
           f"失敗 {STATS['failed_images']} 張")
 
-    fetched_at = now_macau()
-
     data = {
-        "fetched_at": now_macau("%Y-%m-%d %H:%M:%S"),
+        "fetched_at": (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S"),
         "source": f"{BASE_URL}/col5.html",
         "count": len(cards),
         "cards": cards,
@@ -834,11 +1043,9 @@ def main():
         json.dump(data, f, ensure_ascii=False, indent=2)
     print(f"\n資料已保存: {DATA_FILE}")
 
-    html_output = generate_html(cards, articles, fetched_at)
+    html_output = generate_html(cards, articles)
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         f.write(html_output)
-
-    write_pwa_assets()
 
     print(f"\n完成！")
     print(f"  頁面: {OUTPUT_FILE}")
