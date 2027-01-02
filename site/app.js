@@ -764,6 +764,8 @@
   function openSettings(note) {
     if (!$('llmModal')) return;
     fillSettings();
+    if ($('llmKey')) $('llmKey').type = 'password';
+    if ($('llmKeyEye')) $('llmKeyEye').textContent = '顯示';
     $('llmNote').textContent = note || '';
     $('llmModal').classList.add('visible');
   }
@@ -1088,6 +1090,14 @@
       $('llmTest').addEventListener('click', testConnection);
       $('llmSave').addEventListener('click', saveSettings);
       $('llmCancel').addEventListener('click', closeSettings);
+      if ($('llmKeyEye')) {
+        $('llmKeyEye').addEventListener('click', function () {
+          var input = $('llmKey');
+          var show = input.type === 'password';
+          input.type = show ? 'text' : 'password';
+          $('llmKeyEye').textContent = show ? '隱藏' : '顯示';
+        });
+      }
       $('llmModal').addEventListener('click', function (ev) {
         if (ev.target === $('llmModal')) closeSettings();
       });
