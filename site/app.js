@@ -743,7 +743,8 @@
     }).catch(function (e) {
       if (token !== state.sumToken) return;
       setSumBox('<div class="as-error">' + escapeHtml(e && e.message ? e.message : '生成失敗') +
-        ' <button class="as-retry" type="button" data-ai-retry="' + escapeHtml(link) + '">重試</button></div>');
+        ' <button class="as-retry" type="button" data-ai-retry="' + escapeHtml(link) + '">重試</button>' +
+        ' <button class="as-open-cfg" type="button">⚙ 改設定</button></div>');
     });
   }
 
@@ -823,6 +824,8 @@
   }
 
   function saveSettings() {
+    var box = $('sumBox');
+    var hadProblem = !!(box && box.querySelector('.as-error, .as-note'));
     state.llm = {
       provider: $('llmProvider').value,
       base: ($('llmBase').value || '').trim(),
@@ -831,7 +834,11 @@
     };
     saveLlm();
     closeSettings();
-    if (state.activeLink) paintSummary(state.activeLink);
+    if (state.activeLink && hadProblem && llmReady() && !state.sums[state.activeLink]) {
+      runSummary(state.activeLink, false);
+    } else if (state.activeLink) {
+      paintSummary(state.activeLink);
+    }
     setStatus(llmReady() ? 'AI 摘要已就緒（' + (state.llm.model || '預設模型') + '）'
       : 'AI 摘要未設定 key', '', false);
     setTimeout(function () {
