@@ -27,18 +27,57 @@
     bodies: 'modaily.v2.bodies',
     meta: 'modaily.v2.meta',
     ttl: 'modaily.v2.ttl',
-    gate: 'modaily_gate_until'
+    gate: 'modaily_gate_until',
+    llm: 'modaily.v3.llm',
+    sums: 'modaily.v3.sums'
+  };
+
+  /* 免費／低成本的 OpenAI 兼容服務預設值；全部可在「AI 設定」裡改 */
+  var LLM_PRESETS = {
+    gemini: {
+      label: 'Gemini 免費層',
+      base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-2.5-flash',
+      keyHint: 'https://aistudio.google.com/apikey'
+    },
+    siliconflow: {
+      label: '硅基流動',
+      base: 'https://api.siliconflow.cn/v1',
+      model: 'Qwen/Qwen2.5-7B-Instruct',
+      keyHint: 'https://cloud.siliconflow.cn/account/ak'
+    },
+    openrouter: {
+      label: 'OpenRouter :free',
+      base: 'https://openrouter.ai/api/v1',
+      model: '',
+      keyHint: 'https://openrouter.ai/keys'
+    },
+    llm7: {
+      label: 'llm7（可免 key，額度很緊）',
+      base: 'https://api.llm7.io/v1',
+      model: 'default',
+      keyHint: 'https://token.llm7.io/'
+    },
+    custom: {
+      label: '自訂（OpenAI 兼容）',
+      base: '',
+      model: '',
+      keyHint: ''
+    }
   };
 
   var state = {
     cards: [],       // [{link,title,time,image}]  依時間新→舊
     bodies: {},      // {link: {h: html, a: ts}}
+    sums: {},        // {link: {summary, points, tags, model, at}}
+    llm: { provider: 'gemini', base: '', model: '', key: '' },
     meta: { lastOk: 0, lastTry: 0 },
     ttlMin: 60,
     activeLink: '',
     syncing: false,
     openMonths: null,
-    bodyToken: 0
+    bodyToken: 0,
+    sumToken: 0
   };
 
   /* ---------------- 小工具 ---------------- */
@@ -107,6 +146,38 @@
     state.meta = readJSON(LS.meta, { lastOk: 0, lastTry: 0 }) || { lastOk: 0, lastTry: 0 };
     var ttl = parseInt(localStorage.getItem(LS.ttl) || '', 10);
     state.ttlMin = (ttl === 0 || ttl === 30 || ttl === 60) ? ttl : 60;
+
+    var sums = readJSON(LS.sums, {});
+    state.sums = (sums && typeof sums === 'object') ? sums : {};
+
+    var llm = readJSON(LS.llm, null);
+    if (llm && typeof llm === 'object') {
+      state.llm = {
+        provider: LLM_PRESETS[llm.provider] ? llm.provider : 'custom',
+        base: llm.base || '',
+        model: llm.model || '',
+        key: llm.key || ''
+      };
+    }
+  }
+
+  function saveSums() {
+    var json = JSON.stringify(state.sums);
+    if (json.length <= 400000) {
+      if (writeJSON(LS.sums, state.sums)) return;
+    }
+    var keys = Object.keys(state.sums).sort(function (a, b) {
+      return (state.sums[a].at || 0) - (state.sums[b].at || 0);
+    });
+    while (keys.length && json.length > 300000) {
+      delete state.sums[keys.shift()];
+      json = JSON.stringify(state.sums);
+    }
+    writeJSON(LS.sums, state.sums);
+  }
+
+  function saveLlm() {
+    writeJSON(LS.llm, state.llm);
   }
 
   function saveCards() {
@@ -419,7 +490,11 @@
   function renderArticleShell(card, bodyHtml) {
     var content = $('content');
     var header = '<h1 class="article-title">' + escapeHtml(card.title) + '</h1>' +
-      '<div class="article-time">' + escapeHtml(card.time) + '</div>';
+      '<div class="article-meta">' +
+        '<span class="article-time">' + escapeHtml(card.time) + '</span>' +
+        '<button id="aiSummaryBtn" class="ai-btn" type="button" data-ai="' + escapeHtml(card.link) + '">✦ AI 摘要</button>' +
+      '</div>' +
+      '<div id="sumBox"></div>';
     content.innerHTML = header + bodyHtml + footerHtml(card.link);
   }
 
@@ -467,6 +542,7 @@
 
     if (state.bodies[link]) {
       renderArticleShell(card, '<div class="article-body">' + state.bodies[link].h + '</div>');
+      paintSummary(link);
       updateGoTop();
       return;
     }
@@ -481,6 +557,7 @@
       state.bodies[link] = { h: body, a: Date.now() };
       saveBodies();
       renderArticleShell(card, '<div class="article-body">' + body + '</div>');
+      paintSummary(link);
       updateGoTop();
     }).catch(function (e) {
       if (token !== state.bodyToken) return;
@@ -490,6 +567,273 @@
       showContentError(msg, link);
       updateGoTop();
     });
+  }
+
+  /* ---------------- AI 摘要（免費 OpenAI 兼容服務，key 只存本機） ---------------- */
+  var SUMMARY_SYSTEM = '你是澳門日報的新聞編輯助手。請用繁體中文（澳門用語）提煉這篇新聞，' +
+    '只輸出一個 JSON 物件，不要任何解釋或 Markdown 標記，格式為：' +
+    '{"summary":"核心摘要，100 字內，客觀陳述事實",' +
+    '"points":["關鍵重點1","關鍵重點2","關鍵重點3"],"tags":["分類標籤","地區或機構"]}' +
+    '。要點每條 25 字內；標籤 3 至 5 個，每個 2 至 6 字。不要編造原文沒有的數字或人物。';
+
+  function llmBase() { return (state.llm.base || '').replace(/\/+$/, ''); }
+  function llmReady() { return !!llmBase() && (!!state.llm.key || state.llm.provider === 'llm7'); }
+
+  function articlePlainText(limit) {
+    var body = document.querySelector('#content .article-body');
+    var title = document.querySelector('#content .article-title');
+    if (!body) return '';
+    var txt = (body.innerText || body.textContent || '').replace(/[ \t]+/g, ' ');
+    txt = txt.replace(/\n{3,}/g, '\n\n').trim();
+    var head = title ? title.textContent.trim() + '\n' : '';
+    return (head + txt).slice(0, limit || 6000);
+  }
+
+  function parseModelJson(text) {
+    if (!text) return null;
+    var t = String(text).trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+    try { return JSON.parse(t); } catch (e) {}
+    var m = t.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try { return JSON.parse(m[0]); } catch (e) { return null; }
+  }
+
+  function normalizeSummary(data) {
+    if (!data || typeof data !== 'object') return null;
+    var summary = String(data.summary || '').trim();
+    if (!summary) return null;
+    var points = (data.points || []).map(function (p) { return String(p).trim(); })
+      .filter(Boolean).slice(0, 4);
+    var tags = (data.tags || []).map(function (t) { return String(t).trim().replace(/^#+/, ''); })
+      .filter(Boolean).slice(0, 6);
+    return { summary: summary.slice(0, 220), points: points, tags: tags };
+  }
+
+  function errorTextFor(status, raw) {
+    var body = String(raw || '');
+    if (/api[\s_-]?key[\s\S]{0,30}(invalid|not valid|required|missing)|(invalid|valid|no|pass)[\s\S]{0,12}api[\s_-]?key|incorrect api key|unauthenticated|invalid authentication/i.test(body)) {
+      return 'API Key 無效或已停用（' + status + '），可按「⚙」重填 Key';
+    }
+    if (/quota|rate limit|too many requests|exceeded/i.test(body) && status !== 400) {
+      return '免費額度或頻率到上限（' + status + '），稍後再試';
+    }
+    if (/location is not supported|not available in your (country|region)|unsupported_country|failed_precondition/i.test(body)) {
+      return '這個服務在此地區不可用（' + status + '），可按「⚙」改用硅基流動或 OpenRouter';
+    }
+    if (status === 401 || status === 403) return 'API Key 無效或沒有權限（' + status + '）';
+    if (status === 429) return '免費額度或頻率到上限（429），稍後再試';
+    if (status === 400) return '請求被拒（400），模型名稱可能不對，可按「⚙」再測試連線';
+    if (status === 404) return '找不到接口（404），檢查 API 位址是否包含 /v1';
+    return 'AI 服務回應錯誤（' + status + '）' + (body ? '：' + body.slice(0, 120) : '');
+  }
+
+  function chatCompletion(messages, opts) {
+    opts = opts || {};
+    var base = llmBase();
+    if (!base) return Promise.reject(new Error('尚未設定 API 位址。'));
+
+    var headers = { 'Content-Type': 'application/json' };
+    if (state.llm.key) headers.Authorization = 'Bearer ' + state.llm.key;
+
+    var payload = {
+      model: state.llm.model || 'default',
+      messages: messages,
+      temperature: 0.3,
+      max_tokens: opts.maxTokens || 600
+    };
+
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, opts.timeout || 45000);
+
+    return fetch(base + '/chat/completions', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(payload),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      clearTimeout(timer);
+      return res.text().then(function (raw) {
+        if (!res.ok) {
+          var err = new Error(errorTextFor(res.status, raw));
+          err.status = res.status;
+          throw err;
+        }
+        var data = null;
+        try { data = JSON.parse(raw); } catch (e) {}
+        var msg = data && data.choices && data.choices[0] && data.choices[0].message;
+        return (msg && msg.content) || '';
+      });
+    }, function (e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') throw new Error('生成逾時，請重試。');
+      throw new Error('連不到 AI 服務（網絡問題，或該平台不允許瀏覽器直連）。');
+    });
+  }
+
+  function paintSummary(link) {
+    var box = $('sumBox');
+    if (!box) return;
+    var s = state.sums[link];
+    if (!s) { box.innerHTML = ''; return; }
+
+    var h = '<div class="article-summary">';
+    h += '<div class="as-head"><span class="as-badge">✦ AI 摘要</span>';
+    if (s.model) h += '<span class="as-model">' + escapeHtml(s.model) + '</span>';
+    h += '<button class="as-regen" type="button" data-ai-regen="' + escapeHtml(link) + '">重新生成</button></div>';
+    if (s.summary) h += '<p class="as-text">' + escapeHtml(s.summary) + '</p>';
+    if (s.points && s.points.length) {
+      h += '<ul class="as-points">';
+      for (var i = 0; i < s.points.length; i++) h += '<li>' + escapeHtml(s.points[i]) + '</li>';
+      h += '</ul>';
+    }
+    if (s.tags && s.tags.length) {
+      h += '<div class="as-tags">';
+      for (var j = 0; j < s.tags.length; j++) h += '<span>#' + escapeHtml(s.tags[j]) + '</span>';
+      h += '</div>';
+    }
+    h += '</div>';
+    box.innerHTML = h;
+  }
+
+  function setSumBox(html) {
+    var box = $('sumBox');
+    if (box) box.innerHTML = html;
+  }
+
+  function runSummary(link, force) {
+    var card = findCard(link);
+    if (!card) return;
+
+    if (state.sums[link] && !force) { paintSummary(link); return; }
+
+    if (!llmReady()) {
+      setSumBox('<div class="as-note">要先設定一個免費平台的 API Key 才能生成摘要。<br>' +
+        '<button class="as-open-cfg" type="button">⚙ 打開 AI 設定</button></div>');
+      return;
+    }
+
+    var text = articlePlainText();
+    if (!text) { setSumBox('<div class="as-error">這篇正文還沒載入，稍後再試。</div>'); return; }
+
+    var token = ++state.sumToken;
+    setSumBox('<div class="as-loading"><span class="spin"></span>AI 正在讀這篇…</div>');
+
+    chatCompletion([
+      { role: 'system', content: SUMMARY_SYSTEM },
+      { role: 'user', content: text }
+    ]).then(function (content) {
+      if (token !== state.sumToken) return;
+      var parsed = normalizeSummary(parseModelJson(content));
+      if (!parsed) {
+        var raw = String(content || '').trim();
+        if (!raw) throw new Error('模型沒有回內容');
+        parsed = { summary: raw.slice(0, 220), points: [], tags: [] };
+      }
+      parsed.model = state.llm.model || '';
+      parsed.at = Date.now();
+      state.sums[link] = parsed;
+      saveSums();
+      paintSummary(link);
+    }).catch(function (e) {
+      if (token !== state.sumToken) return;
+      setSumBox('<div class="as-error">' + escapeHtml(e && e.message ? e.message : '生成失敗') +
+        ' <button class="as-retry" type="button" data-ai-retry="' + escapeHtml(link) + '">重試</button></div>');
+    });
+  }
+
+  /* ---------------- AI 設定面板 ---------------- */
+  function fillSettings() {
+    var p = state.llm.provider;
+    var preset = LLM_PRESETS[p] || LLM_PRESETS.custom;
+    $('llmProvider').value = LLM_PRESETS[p] ? p : 'custom';
+    $('llmBase').value = state.llm.base || preset.base || '';
+    $('llmModel').value = state.llm.model || preset.model || '';
+    $('llmKey').value = state.llm.key || '';
+    var out = $('llmTestOut');
+    out.className = 'llm-out';
+    out.textContent = '';
+  }
+
+  function openSettings(note) {
+    if (!$('llmModal')) return;
+    fillSettings();
+    $('llmNote').textContent = note || '';
+    $('llmModal').classList.add('visible');
+  }
+  function closeSettings() {
+    if ($('llmModal')) $('llmModal').classList.remove('visible');
+  }
+
+  function applyPreset(name) {
+    var preset = LLM_PRESETS[name];
+    if (!preset) return;
+    $('llmBase').value = preset.base || '';
+    $('llmModel').value = preset.model || '';
+    var out = $('llmTestOut');
+    out.className = 'llm-out';
+    out.textContent = preset.keyHint ? '可在此申請 key：' + preset.keyHint : '';
+  }
+
+  function pickModel(ids) {
+    var free = ids.filter(function (id) { return /:free$/i.test(id); });
+    var pool = free.length ? free : ids.filter(function (id) {
+      return /(flash|mini|lite|7b|8b|qwen|gpt-oss)/i.test(id);
+    });
+    if (!pool.length) pool = ids;
+    var pref = pool.filter(function (id) { return /flash/i.test(id) && !/lite/i.test(id); })[0] ||
+      pool.filter(function (id) { return /qwen/i.test(id); })[0] ||
+      pool[0];
+    return pref || '';
+  }
+
+  function testConnection() {
+    var out = $('llmTestOut');
+    var base = ($('llmBase').value || '').trim().replace(/\/+$/, '');
+    var key = ($('llmKey').value || '').trim();
+    if (!base) { out.className = 'llm-out err'; out.textContent = '先填 API 位址'; return; }
+
+    out.className = 'llm-out busy';
+    out.textContent = '測試中…';
+
+    var headers = key ? { Authorization: 'Bearer ' + key } : {};
+    fetch(base + '/models', { headers: headers }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(function (d) {
+      var ids = (d && d.data ? d.data : []).map(function (m) { return m.id || m.name; })
+        .filter(Boolean);
+      if (!ids.length) throw new Error('沒有回傳模型清單');
+      var cur = ($('llmModel').value || '').trim();
+      var picked = ids.indexOf(cur) >= 0 ? cur : pickModel(ids);
+      if (picked && picked !== cur) $('llmModel').value = picked;
+      out.className = 'llm-out ok';
+      out.textContent = '連線成功（' + ids.length + ' 個模型）' +
+        (picked && picked !== cur ? '，已自動選用 ' + picked : '，模型 ' + cur + ' 可用');
+    }).catch(function (e) {
+      out.className = 'llm-out err';
+      out.textContent = '測試失敗：' + (e && e.message ? e.message : '未知錯誤') +
+        '。若該平台不支援 /models，可略過測試直接儲存。';
+    });
+  }
+
+  function saveSettings() {
+    state.llm = {
+      provider: $('llmProvider').value,
+      base: ($('llmBase').value || '').trim(),
+      model: ($('llmModel').value || '').trim(),
+      key: ($('llmKey').value || '').trim()
+    };
+    saveLlm();
+    closeSettings();
+    if (state.activeLink) paintSummary(state.activeLink);
+    setStatus(llmReady() ? 'AI 摘要已就緒（' + (state.llm.model || '預設模型') + '）'
+      : 'AI 摘要未設定 key', '', false);
+    setTimeout(function () {
+      var meta = state.meta.lastOk;
+      if (!state.syncing && meta) {
+        setStatus('本地快取 · 更新於 ' + fmtClock(meta) + '（' + fmtAgo(meta) + '）', '', false);
+      }
+    }, 2600);
   }
 
   /* ---------------- Bottom Sheet ---------------- */
@@ -699,6 +1043,18 @@
         openArticle(link);
         return;
       }
+
+      /* --- AI 摘要相關按鈕 --- */
+      var aiBtn = e.target.closest ? e.target.closest('[data-ai]') : null;
+      if (aiBtn) { runSummary(aiBtn.getAttribute('data-ai'), false); return; }
+
+      var regen = e.target.closest ? e.target.closest('[data-ai-regen]') : null;
+      if (regen) { runSummary(regen.getAttribute('data-ai-regen'), true); return; }
+
+      var aiRetry = e.target.closest ? e.target.closest('[data-ai-retry]') : null;
+      if (aiRetry) { runSummary(aiRetry.getAttribute('data-ai-retry'), true); return; }
+
+      if (e.target.closest && e.target.closest('.as-open-cfg')) { openSettings(''); return; }
     });
 
     $('menuBtn').addEventListener('click', openSheet);
@@ -709,6 +1065,20 @@
     $('refreshBtn').addEventListener('click', function () {
       sync(true).then(function () { updateGoTop(); });
     });
+
+    /* --- AI 設定面板 --- */
+    if ($('aiCfgBtn')) {
+      $('aiCfgBtn').addEventListener('click', function () { openSettings(''); });
+      $('llmProvider').addEventListener('change', function () {
+        applyPreset($('llmProvider').value);
+      });
+      $('llmTest').addEventListener('click', testConnection);
+      $('llmSave').addEventListener('click', saveSettings);
+      $('llmCancel').addEventListener('click', closeSettings);
+      $('llmModal').addEventListener('click', function (ev) {
+        if (ev.target === $('llmModal')) closeSettings();
+      });
+    }
 
     var sel = $('ttlSel');
     sel.value = String(state.ttlMin);

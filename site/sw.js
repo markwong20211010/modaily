@@ -5,12 +5,12 @@
    - 其他同源資源（圖示、快照）用 stale-while-revalidate，先快後新
    - auth.json 永遠走網絡（改密碼後不能命中舊雜湊）
 */
-const VERSION = 'modaily-v6';
+const VERSION = 'modaily-v7';
 const CACHE = VERSION;
 const ASSETS = [
   './',
   './index.html',
-  './app.js?v=20270102',
+  './app.js?v=20270102b',
   './manifest.json',
   './snapshot.json',
   './icon-192.png',
