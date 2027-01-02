@@ -43,13 +43,19 @@
     siliconflow: {
       label: '硅基流動',
       base: 'https://api.siliconflow.cn/v1',
-      model: 'Qwen/Qwen2.5-7B-Instruct',
+      model: 'THUDM/GLM-Z1-9B-0414',
       keyHint: 'https://cloud.siliconflow.cn/account/ak'
+    },
+    groq: {
+      label: 'Groq 免費層（快）',
+      base: 'https://api.groq.com/openai/v1',
+      model: 'openai/gpt-oss-20b',
+      keyHint: 'https://console.groq.com/keys'
     },
     openrouter: {
       label: 'OpenRouter :free',
       base: 'https://openrouter.ai/api/v1',
-      model: '',
+      model: 'deepseek/deepseek-chat-v3.1:free',
       keyHint: 'https://openrouter.ai/keys'
     },
     llm7: {
