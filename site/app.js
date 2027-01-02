@@ -37,7 +37,7 @@
     gemini: {
       label: 'Gemini 免費層',
       base: 'https://generativelanguage.googleapis.com/v1beta/openai',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-2.5-flash-lite',
       keyHint: 'https://aistudio.google.com/apikey'
     },
     siliconflow: {
@@ -615,19 +615,59 @@
     return { summary: summary.slice(0, 220), points: points, tags: tags };
   }
 
-  function errorTextFor(status, raw) {
-    var body = String(raw || '');
-    if (/api[\s_-]?key[\s\S]{0,30}(invalid|not valid|required|missing)|(invalid|valid|no|pass)[\s\S]{0,12}api[\s_-]?key|incorrect api key|unauthenticated|invalid authentication/i.test(body)) {
-      return 'API Key 無效或已停用（' + status + '），可按「⚙」重填 Key';
+  function providerLabel() {
+    var p = LLM_PRESETS[state.llm.provider];
+    return (p && p.label) ? p.label : '這個服務';
+  }
+
+  function retryDelayFrom(body, headerValue) {
+    var head = parseFloat(String(headerValue || '').trim());
+    if (!isNaN(head) && head > 0) return Math.round(head);
+    var m = /retry in\s*([\d.]+)\s*s/i.exec(body || '') ||
+      /try again in\s*([\d.]+)\s*s/i.exec(body || '') ||
+      /after\s*([\d.]+)\s*s(?:ec|econd)/i.exec(body || '');
+    if (m) {
+      var sec = parseFloat(m[1]);
+      if (!isNaN(sec) && sec > 0) return Math.round(sec);
     }
-    if (/quota|rate limit|too many requests|exceeded/i.test(body) && status !== 400) {
-      return '免費額度或頻率到上限（' + status + '），稍後再試';
+    var mm = /wait\s*([\d.]+)\s*min/i.exec(body || '');
+    if (mm) {
+      var mins = parseFloat(mm[1]);
+      if (!isNaN(mins) && mins > 0) return Math.round(mins * 60);
+    }
+    return 0;
+  }
+
+  function fmtWait(sec) {
+    if (!sec) return '';
+    if (sec < 90) return Math.round(sec) + ' 秒';
+    if (sec < 5400) return Math.round(sec / 60) + ' 分鐘';
+    return Math.round(sec / 3600) + ' 小時';
+  }
+
+  function errorTextFor(status, raw, retryAfter) {
+    var body = String(raw || '');
+    var who = providerLabel();
+    if (/api[\s_-]?key[\s\S]{0,30}(invalid|not valid|required|missing)|(invalid|valid|no|pass)[\s\S]{0,12}api[\s_-]?key|incorrect api key|unauthenticated|invalid authentication/i.test(body)) {
+      return 'API Key 無效或已停用（' + status + '），可按「⚙ 改設定」重填 Key';
     }
     if (/location is not supported|not available in your (country|region)|unsupported_country|failed_precondition/i.test(body)) {
-      return '這個服務在此地區不可用（' + status + '），可按「⚙」改用硅基流動或 OpenRouter';
+      return who + ' 在此地區不可用（' + status + '），可按「⚙ 改設定」改用 Groq 或硅基流動';
+    }
+    if (status === 429 || /quota|rate limit|too many requests|exceeded/i.test(body)) {
+      var daily = /per day|daily|rpd|requests per day|今天|每日/i.test(body);
+      var minute = /per minute|rpm|per min\b/i.test(body);
+      var scope = daily ? '今日免費額度' : (minute ? '每分鐘頻率' : '免費額度或頻率');
+      var tail = retryAfter
+        ? '，約 ' + fmtWait(retryAfter) + '後可再試'
+        : '，稍後再試';
+      return who + ' ' + scope + '到上限（' + status + '）' + tail +
+        (retryAfter > 120 || !retryAfter ? '；急用的話按「⚙ 改設定」換另一個平台' : '');
     }
     if (status === 401 || status === 403) return 'API Key 無效或沒有權限（' + status + '）';
-    if (status === 429) return '免費額度或頻率到上限（429），稍後再試';
+    if (/model[\s\S]{0,30}(not found|not exist|does not exist|is not supported|no longer available|invalid|unsupported)/i.test(body)) {
+      return '模型「' + (state.llm.model || '') + '」不存在或已下架（' + status + '），按「⚙ 改設定」→「測試連線」自動挑一個';
+    }
     if (status === 400) return '請求被拒（400），模型名稱可能不對，可按「⚙」再測試連線';
     if (status === 404) return '找不到接口（404），檢查 API 位址是否包含 /v1';
     return 'AI 服務回應錯誤（' + status + '）' + (body ? '：' + body.slice(0, 120) : '');
@@ -660,8 +700,10 @@
       clearTimeout(timer);
       return res.text().then(function (raw) {
         if (!res.ok) {
-          var err = new Error(errorTextFor(res.status, raw));
+          var wait = retryDelayFrom(raw, res.headers.get('retry-after'));
+          var err = new Error(errorTextFor(res.status, raw, wait));
           err.status = res.status;
+          err.retryAfter = wait;
           throw err;
         }
         var data = null;
@@ -706,7 +748,7 @@
     if (box) box.innerHTML = html;
   }
 
-  function runSummary(link, force) {
+  function runSummary(link, force, auto) {
     var card = findCard(link);
     if (!card) return;
 
@@ -742,6 +784,15 @@
       paintSummary(link);
     }).catch(function (e) {
       if (token !== state.sumToken) return;
+      // 429 且平台告知短時間可再試：等夠時間自動重試一次，不必自己按
+      var wait = (e && e.status === 429 && e.retryAfter) ? e.retryAfter : 0;
+      if (wait > 0 && wait <= 60 && !auto) {
+        setSumBox('<div class="as-loading"><span class="spin"></span>平台忙（429），約 ' + wait + ' 秒後自動重試…</div>');
+        setTimeout(function () {
+          if (state.activeLink === link) runSummary(link, true);
+        }, (wait + 1) * 1000);
+        return;
+      }
       setSumBox('<div class="as-error">' + escapeHtml(e && e.message ? e.message : '生成失敗') +
         ' <button class="as-retry" type="button" data-ai-retry="' + escapeHtml(link) + '">重試</button>' +
         ' <button class="as-open-cfg" type="button">⚙ 改設定</button></div>');
@@ -789,8 +840,10 @@
       return /(flash|mini|lite|7b|8b|qwen|gpt-oss)/i.test(id);
     });
     if (!pool.length) pool = ids;
-    var pref = pool.filter(function (id) { return /flash/i.test(id) && !/lite/i.test(id); })[0] ||
-      pool.filter(function (id) { return /qwen/i.test(id); })[0] ||
+    // 摘要這種短任務：優先挑每日額度較寬的 lite／小模型
+    var pref = pool.filter(function (id) { return /lite/i.test(id); })[0] ||
+      pool.filter(function (id) { return /flash/i.test(id); })[0] ||
+      pool.filter(function (id) { return /qwen|gpt-oss|mini/i.test(id); })[0] ||
       pool[0];
     return pref || '';
   }
