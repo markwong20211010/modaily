@@ -64,6 +64,23 @@ python tools/build_snapshot.py 5 20   # 5 頁 + 20 篇
 `.github/workflows/update.yml` 只剩「push 到 main → 上傳 `site/` → 部署 Pages」，
 `schedule` 已移除，Actions 不會再自己跑。
 
+### 密碼門（PBKDF2 雜湊，倉庫不含明文）
+
+`site/auth.json` 只放 `algorithm / iterations / salt_b64 / hash_b64 / updated_at`，
+瀏覽器輸入密碼後用 `crypto.subtle` 以相同參數派生 32 bytes 再與 `hash_b64` 比對；
+驗證通過才寫 `localStorage: modaily_gate_until`（7 天免輸入）。
+`site/` 內沒有任何明文密碼，也不是用 JS 假裝加密後硬比對字串。
+
+改密碼（只在這一台機器做）：
+
+```bash
+python tools/make_auth.py           # 互動輸入兩次，寫入 site/auth.json
+python tools/make_auth.py "新密碼"
+```
+
+`tools/make_auth.py` 已在 `.gitignore` 內，不會進倉庫；提交的只有新產生的 `site/auth.json`。
+Service Worker 也刻意不攔截 `/auth.json`，確保改密碼後不會拿到舊雜湊。
+
 ### 已知限制
 
 - 讀取器免費額度約每分鐘 20 次，正常使用（每次開站 1–2 次請求）不會碰到；連續快速點開很多篇會短暫 429，稍等即可。

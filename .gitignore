@@ -4,3 +4,7 @@ __pycache__/
 tmp_*.py
 tmp_*.html
 .DS_Store
+
+# 本機專用：產生 site/auth.json 的密碼雜湊工具與明文，不進 git
+tools/make_auth.py
+.modaily_password

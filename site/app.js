@@ -523,13 +523,16 @@
   }
 
   /* ---------------- 門禁 ---------------- */
+  /* 頁面不含明文密碼：只在 site/auth.json 放 salt + PBKDF2 加鹽雜湊，
+     使用者輸入後在瀏覽器用同樣參數派生一次再比對。
+     改密碼：本機跑 python tools/make_auth.py（該工具不進 git）。 */
   function initGate() {
     var overlay = $('gateOverlay');
     if (!overlay) return;
-    var PWD = String.fromCharCode(87, 115, 49, 50, 51, 52, 53, 54); // 與原版一致
     var TTL = 7 * 24 * 60 * 60 * 1000;
+    var configPromise = null;
 
-    function valid() {
+    function unlockedRecently() {
       try {
         var until = localStorage.getItem(LS.gate);
         return until && Date.now() < parseInt(until, 10);
@@ -540,23 +543,80 @@
       document.documentElement.classList.remove('gate-locked');
       document.body.classList.remove('gate-locked');
     }
-    function submit() {
-      var input = $('gateInput'), err = $('gateError');
-      if (!input) return;
-      if (input.value === PWD) {
-        try { localStorage.setItem(LS.gate, String(Date.now() + TTL)); } catch (e) {}
-        if (err) err.textContent = '';
-        unlock();
-      } else {
-        if (err) err.textContent = '密碼錯誤，請重試';
-        input.value = '';
-        input.focus();
+
+    function loadConfig() {
+      if (!configPromise) {
+        configPromise = fetch('auth.json', { cache: 'no-store' }).then(function (r) {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.json();
+        }).then(function (cfg) {
+          if (!cfg || !cfg.salt_b64 || !cfg.hash_b64) throw new Error('auth.json 格式不正確');
+          return cfg;
+        });
+        configPromise.catch(function () { configPromise = null; });  // 允許稍後重試
       }
+      return configPromise;
+    }
+
+    function b64ToBytes(b64) {
+      var raw = atob(b64), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+      return out;
+    }
+    function bytesToB64(buf) {
+      var bytes = new Uint8Array(buf), s = '';
+      for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+      return btoa(s);
+    }
+
+    function verify(password, cfg) {
+      if (!window.crypto || !window.crypto.subtle) {
+        return Promise.reject(new Error('此環境不支援加密驗證，請改用 HTTPS 或 localhost 開啟。'));
+      }
+      return crypto.subtle.importKey(
+        'raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']
+      ).then(function (key) {
+        return crypto.subtle.deriveBits({
+          name: 'PBKDF2',
+          salt: b64ToBytes(cfg.salt_b64),
+          iterations: cfg.iterations || 310000,
+          hash: 'SHA-256'
+        }, key, 256);
+      }).then(function (bits) {
+        return bytesToB64(bits) === cfg.hash_b64;
+      });
+    }
+
+    function submit() {
+      var input = $('gateInput'), err = $('gateError'), btn = $('gateBtn');
+      if (!input || !btn) return;
+      var pw = input.value;
+      if (!pw) { if (err) err.textContent = '請輸入密碼'; return; }
+
+      btn.disabled = true;
+      if (err) err.textContent = '';
+
+      loadConfig().then(function (cfg) {
+        return verify(pw, cfg);
+      }).then(function (ok) {
+        if (!ok) {
+          if (err) err.textContent = '密碼不正確，請重試。';
+          input.value = '';
+          input.focus();
+          return;
+        }
+        try { localStorage.setItem(LS.gate, String(Date.now() + TTL)); } catch (e) {}
+        unlock();
+      }).catch(function (e) {
+        if (err) err.textContent = (e && e.message) ? e.message : '驗證失敗，請重試。';
+      }).then(function () {
+        btn.disabled = false;
+      });
     }
 
     $('gateBtn').addEventListener('click', submit);
 
-    if (valid()) {
+    if (unlockedRecently()) {
       unlock();
     } else {
       document.documentElement.classList.add('gate-locked');
@@ -566,6 +626,7 @@
         input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
         setTimeout(function () { input.focus(); }, 100);
       }
+      loadConfig().catch(function () {});   // 預熱，失敗不影響畫面
     }
   }
 

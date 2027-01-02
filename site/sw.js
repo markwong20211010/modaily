@@ -3,7 +3,7 @@
    - 同源資源用 stale-while-revalidate：先給快取，同時背景更新，避免改了 app.js 卻一直拿到舊版
    - 導航請求 network-first，失敗才回快取（離線仍可打開）
 */
-const VERSION = 'modaily-v3';
+const VERSION = 'modaily-v4';
 const CACHE = VERSION;
 const ASSETS = [
   './',
@@ -40,6 +40,8 @@ self.addEventListener('fetch', function (e) {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;   // 跨域交給網絡，不插手
+  // 驗證配置必須每次取新檔，否則改密碼後舊雜湊還會留在快取裡
+  if (url.pathname.endsWith('/auth.json')) return;
 
   if (req.mode === 'navigate') {
     e.respondWith(
