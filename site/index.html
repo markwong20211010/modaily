@@ -525,10 +525,12 @@
 
     <label>服務
       <select id="llmProvider">
-        <option value="gemini">Gemini 免費層（推薦）</option>
-        <option value="siliconflow">硅基流動</option>
-        <option value="groq">Groq 免費層（快）</option>
+        <option value="qiniu">七牛雲 Conatus 免費（每日 1 億 Token）</option>
+        <option value="modelscope">ModelScope 魔搭免費推理（每日 2000 次）</option>
+        <option value="gemini">Gemini 免費層</option>
+        <option value="siliconflow">硅基流動（僅部分型號免費）</option>
         <option value="openrouter">OpenRouter :free</option>
+        <option value="groq">Groq（澳門／部分地區被攔）</option>
         <option value="llm7">llm7（可免 key，額度很緊）</option>
         <option value="custom">自訂（OpenAI 兼容）</option>
       </select>
@@ -539,7 +541,7 @@
     <label>模型
       <input id="llmModel" type="text" placeholder="例如 gemini-2.5-flash-lite" autocapitalize="off" autocorrect="off" spellcheck="false">
     </label>
-    <p class="llm-hint">免費層的每日次數按「模型」與「帳戶／專案」計，不是按 key；每日次數不夠就挑帶 <b>-lite</b> 的型號，或按「測試連線」讓它自動選一個。</p>
+    <p class="llm-hint">免費層的每日次數按「模型」與「帳戶／專案」計，不是按 key。澳門可用又額度大的兩個：<b>七牛 Conatus</b>（實名後每日 1 億 Token，活動到 2027-01-31）與 <b>ModelScope</b>（每日 2000 次）。</p>
     <label>API Key
       <span class="key-row">
         <input id="llmKey" type="password" placeholder="貼上平台的 API Key" autocomplete="off">
@@ -557,6 +559,6 @@
   </div>
 </div>
 
-<script src="app.js?v=20270102b"></script>
+<script src="app.js?v=20270102c"></script>
 </body>
 </html>

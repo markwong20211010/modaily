@@ -34,6 +34,18 @@
 
   /* 免費／低成本的 OpenAI 兼容服務預設值；全部可在「AI 設定」裡改 */
   var LLM_PRESETS = {
+    qiniu: {
+      label: '七牛雲 Conatus 免費（每日 1 億 Token）',
+      base: 'https://openai.qiniu.com/v1',
+      model: 'qiniu/conatus-free',
+      keyHint: 'https://www.qiniu.com/ai/model/qiniu/conatus-free → 登入實名 → 控制台建立 API Key（活動到 2027-01-31）'
+    },
+    modelscope: {
+      label: 'ModelScope 魔搭免費推理（每日 2000 次）',
+      base: 'https://api-inference.modelscope.cn/v1',
+      model: 'ZhipuAI/GLM-4.7-Flash',
+      keyHint: 'https://www.modelscope.cn/my/myaccesstoken（用「個人訪問令牌」當 API Key）'
+    },
     gemini: {
       label: 'Gemini 免費層',
       base: 'https://generativelanguage.googleapis.com/v1beta/openai',
@@ -41,13 +53,13 @@
       keyHint: 'https://aistudio.google.com/apikey'
     },
     siliconflow: {
-      label: '硅基流動',
+      label: '硅基流動（僅部分型號免費）',
       base: 'https://api.siliconflow.cn/v1',
       model: 'THUDM/GLM-Z1-9B-0414',
       keyHint: 'https://cloud.siliconflow.cn/account/ak'
     },
     groq: {
-      label: 'Groq 免費層（快）',
+      label: 'Groq 免費層（澳門／部分地區被攔）',
       base: 'https://api.groq.com/openai/v1',
       model: 'openai/gpt-oss-20b',
       keyHint: 'https://console.groq.com/keys'
@@ -76,7 +88,7 @@
     cards: [],       // [{link,title,time,image}]  依時間新→舊
     bodies: {},      // {link: {h: html, a: ts}}
     sums: {},        // {link: {summary, points, tags, model, at}}
-    llm: { provider: 'gemini', base: '', model: '', key: '' },
+    llm: { provider: 'qiniu', base: '', model: '', key: '' },
     meta: { lastOk: 0, lastTry: 0 },
     ttlMin: 60,
     activeLink: '',
@@ -652,7 +664,7 @@
       return 'API Key 無效或已停用（' + status + '），可按「⚙ 改設定」重填 Key';
     }
     if (/location is not supported|not available in your (country|region)|unsupported_country|failed_precondition/i.test(body)) {
-      return who + ' 在此地區不可用（' + status + '），可按「⚙ 改設定」改用 Groq 或硅基流動';
+      return who + ' 在此地區不可用（' + status + '），可按「⚙ 改設定」改用七牛 Conatus 或 ModelScope';
     }
     if (status === 429 || /quota|rate limit|too many requests|exceeded/i.test(body)) {
       var daily = /per day|daily|rpd|requests per day|今天|每日/i.test(body);
@@ -714,7 +726,8 @@
     }, function (e) {
       clearTimeout(timer);
       if (e && e.name === 'AbortError') throw new Error('生成逾時，請重試。');
-      throw new Error('連不到 AI 服務（網絡問題，或該平台不允許瀏覽器直連）。');
+      throw new Error('連不上 AI 服務：可能是 Key 不對、平台擋了瀏覽器直連（CORS），或地區／網絡不通。' +
+        '先按「⚙ 改設定」→「測試連線」確認，或換七牛 Conatus／ModelScope。');
     });
   }
 
@@ -835,47 +848,98 @@
   }
 
   function pickModel(ids) {
-    var free = ids.filter(function (id) { return /:free$/i.test(id); });
+    var free = ids.filter(function (id) { return /(:free|conatus-free)$/i.test(id); });
     var pool = free.length ? free : ids.filter(function (id) {
-      return /(flash|mini|lite|7b|8b|qwen|gpt-oss)/i.test(id);
+      return /(flash|mini|lite|7b|8b|qwen|glm|gpt-oss)/i.test(id);
     });
     if (!pool.length) pool = ids;
-    // 摘要這種短任務：優先挑每日額度較寬的 lite／小模型
-    var pref = pool.filter(function (id) { return /lite/i.test(id); })[0] ||
+    // 摘要這種短任務：優先挑每日額度較寬的免費／lite／小模型
+    var pref = pool.filter(function (id) { return /conatus-free$/i.test(id); })[0] ||
+      pool.filter(function (id) { return /lite/i.test(id); })[0] ||
       pool.filter(function (id) { return /flash/i.test(id); })[0] ||
-      pool.filter(function (id) { return /qwen|gpt-oss|mini/i.test(id); })[0] ||
+      pool.filter(function (id) { return /glm|qwen|gpt-oss|mini/i.test(id); })[0] ||
       pool[0];
     return pref || '';
+  }
+
+  /* 真的發一個 1 token 的請求，才驗得出 key／模型／CORS 是否都通 */
+  function probeChat(base, key, model) {
+    var headers = { 'Content-Type': 'application/json' };
+    if (key) headers.Authorization = 'Bearer ' + key;
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 25000);
+    return fetch(base + '/chat/completions', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        model: model,
+        messages: [{ role: 'user', content: 'ping' }],
+        max_tokens: 1,
+        temperature: 0
+      }),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      clearTimeout(timer);
+      return res.text().then(function (raw) {
+        if (!res.ok) {
+          var wait = retryDelayFrom(raw, res.headers.get('retry-after'));
+          var err = new Error(errorTextFor(res.status, raw, wait));
+          err.status = res.status;
+          err.retryAfter = wait;
+          throw err;
+        }
+        return true;
+      });
+    }, function (e) {
+      clearTimeout(timer);
+      if (e && e.name === 'AbortError') throw new Error('測試逾時（25 秒）');
+      throw new Error('連不上（Key 不對、平台擋瀏覽器直連或網絡不通）');
+    });
   }
 
   function testConnection() {
     var out = $('llmTestOut');
     var base = ($('llmBase').value || '').trim().replace(/\/+$/, '');
     var key = ($('llmKey').value || '').trim();
+    var model = ($('llmModel').value || '').trim();
     if (!base) { out.className = 'llm-out err'; out.textContent = '先填 API 位址'; return; }
 
     out.className = 'llm-out busy';
     out.textContent = '測試中…';
 
-    var headers = key ? { Authorization: 'Bearer ' + key } : {};
-    fetch(base + '/models', { headers: headers }).then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    }).then(function (d) {
-      var ids = (d && d.data ? d.data : []).map(function (m) { return m.id || m.name; })
-        .filter(Boolean);
-      if (!ids.length) throw new Error('沒有回傳模型清單');
-      var cur = ($('llmModel').value || '').trim();
-      var picked = ids.indexOf(cur) >= 0 ? cur : pickModel(ids);
-      if (picked && picked !== cur) $('llmModel').value = picked;
-      out.className = 'llm-out ok';
-      out.textContent = '連線成功（' + ids.length + ' 個模型）' +
-        (picked && picked !== cur ? '，已自動選用 ' + picked : '，模型 ' + cur + ' 可用');
-    }).catch(function (e) {
-      out.className = 'llm-out err';
-      out.textContent = '測試失敗：' + (e && e.message ? e.message : '未知錯誤') +
-        '。若該平台不支援 /models，可略過測試直接儲存。';
-    });
+    var picked = model;
+    var count = 0;
+
+    // 模型清單只是「順手拿」，8 秒不回來就跳過，不要拖住整個測試
+    var mctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var mtimer = setTimeout(function () { if (mctrl) mctrl.abort(); }, 8000);
+
+    fetch(base + '/models', {
+      headers: key ? { Authorization: 'Bearer ' + key } : {},
+      signal: mctrl ? mctrl.signal : undefined
+    })
+      .then(function (r) { clearTimeout(mtimer); return r.ok ? r.json() : null; })
+      .catch(function () { clearTimeout(mtimer); return null; })   // 有些平台 /models 要 key、不開放或很慢，取不到不算失敗
+      .then(function (d) {
+        var ids = (d && d.data ? d.data : []).map(function (m) { return m.id || m.name; })
+          .filter(Boolean);
+        count = ids.length;
+        if (ids.length) {
+          picked = ids.indexOf(model) >= 0 ? model : pickModel(ids);
+          if (picked && picked !== model) $('llmModel').value = picked;
+        }
+        if (!picked) throw new Error('先填模型名稱（或留空讓它自動挑）');
+        return probeChat(base, key, picked);
+      })
+      .then(function () {
+        out.className = 'llm-out ok';
+        out.textContent = '連線成功：模型 ' + picked + ' 可用' +
+          (count ? '（平台共 ' + count + ' 個模型）' : '') + '，已實際發過一次請求';
+      })
+      .catch(function (e) {
+        out.className = 'llm-out err';
+        out.textContent = '測試失敗：' + (e && e.message ? e.message : '未知錯誤');
+      });
   }
 
   function saveSettings() {
