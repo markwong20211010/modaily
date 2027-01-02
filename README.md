@@ -81,6 +81,17 @@ python tools/make_auth.py "新密碼"
 `tools/make_auth.py` 已在 `.gitignore` 內，不會進倉庫；提交的只有新產生的 `site/auth.json`。
 Service Worker 也刻意不攔截 `/auth.json`，確保改密碼後不會拿到舊雜湊。
 
+### AI 摘要（瀏覽器即時生成，key 只在本機）
+
+文章標題下有「✦ AI 摘要」按鈕，按下去用前端直接呼叫 OpenAI 兼容的 `chat/completions`，
+生成 100 字摘要、3–4 個要點與 3–5 個標籤；結果寫入 `localStorage: modaily.v3.sums`（永久，可「重新生成」覆蓋）。
+
+- 設定入口：狀態列的「⚙」按鈕；面板內選服務、貼上 API Key（只存這部裝置的 localStorage，不進倉庫、不上傳到本站）。
+- 內建服務：Gemini 免費層、Groq 免費層、硅基流動、OpenRouter `:free`、llm7、自訂（任何 OpenAI 兼容端點）。
+- 按「測試連線」會先 `GET {base}/models` 驗證 key，若填的模型不在清單裡會自動挑一個可用模型。
+- 錯誤會出中文提示（key 無效、額度用完、模型名不對、位址少 `/v1`、地區不支援），不會靜默失敗。
+- 沒有 key 時按鈕只會提示去設定，不會報錯；摘要失敗不影響正文。
+
 ### 已知限制
 
 - 讀取器免費額度約每分鐘 20 次，正常使用（每次開站 1–2 次請求）不會碰到；連續快速點開很多篇會短暫 429，稍等即可。
