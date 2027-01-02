@@ -87,9 +87,13 @@ Service Worker 也刻意不攔截 `/auth.json`，確保改密碼後不會拿到�
 生成 100 字摘要、3–4 個要點與 3–5 個標籤；結果寫入 `localStorage: modaily.v3.sums`（永久，可「重新生成」覆蓋）。
 
 - 設定入口：狀態列的「⚙」按鈕；面板內選服務、貼上 API Key（只存這部裝置的 localStorage，不進倉庫、不上傳到本站）。
-- 內建服務：Gemini 免費層、Groq 免費層、硅基流動、OpenRouter `:free`、llm7、自訂（任何 OpenAI 兼容端點）。
-- 按「測試連線」會先 `GET {base}/models` 驗證 key，若填的模型不在清單裡會自動挑一個可用模型。
-- 錯誤會出中文提示（key 無效、額度用完、模型名不對、位址少 `/v1`、地區不支援），不會靜默失敗。
+- 內建服務（按澳門／中國網絡實測可用性排序）：
+  1. **七牛雲 Conatus**（`https://openai.qiniu.com/v1`，模型 `qiniu/conatus-free`）— 實名後每日 1 億 Token 共享額度，活動到 2027-01-31；瀏覽器可直連。
+  2. **ModelScope 魔搭**（`https://api-inference.modelscope.cn/v1`，模型 `ZhipuAI/GLM-4.7-Flash`）— 每日約 2000 次免費推理；瀏覽器可直連。
+  3. Gemini 免費層、硅基流動（僅部分型號免費）、OpenRouter `:free`、llm7、自訂（任何 OpenAI 兼容端點）。
+  4. Groq 保留但標註「澳門／部分地區被攔」（Cloudflare 403），不要當首選。
+- 按「測試連線」會**真的發一個 1 token 的請求**（比對 `/models` 準：七牛的 `/models` 免 key 也回 200），`/models` 只作順手挑模型且 8 秒不回來就跳過。
+- 錯誤會出中文提示（key 無效、額度用完、模型名不對、位址少 `/v1`、地區不支援、CORS 擋住），不會靜默失敗。
 - 沒有 key 時按鈕只會提示去設定，不會報錯；摘要失敗不影響正文。
 
 ### 已知限制
