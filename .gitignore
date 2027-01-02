@@ -1,4 +1,6 @@
-site/
 data/
 __pycache__/
 *.pyc
+tmp_*.py
+tmp_*.html
+.DS_Store

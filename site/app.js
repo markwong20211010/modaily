@@ -1,0 +1,711 @@
+/* =========================================================================
+   澳門日報 · 即時新聞（前端直連版）
+   -------------------------------------------------------------------------
+   資料來源：https://www.modaily.cn/col5.html（原文站，不帶 CORS 標頭）
+   取數方式：經 r.jina.ai 讀取器取回「原站 HTML」（帶 x-respond-with: html），
+             因此可直接沿用原站的 DOM 結構解析，不需伺服器端抓取。
+   快取策略：localStorage
+       · 清單快取  → 依「自動更新間隔」判斷，預設 60 分鐘
+       · 文章正文  → 抓過就永久保存，同一篇不再重抓
+       · 圖片      → 直接引用原站 URL（<img> 不受 CORS 限制），瀏覽器自行快取
+   ========================================================================= */
+(function () {
+  'use strict';
+
+  var BASE = 'https://www.modaily.cn';
+  var LIST_URL = BASE + '/col5.html';
+  var READER = 'https://r.jina.ai/';
+  var MAX_PAGES = 10;          // 一次更新最多翻幾頁（保護讀取器配額）
+  var PAGE_GAP_MS = 800;       // 翻頁間隔
+  var LIST_TIMEOUT = 30000;
+  var ARTICLE_TIMEOUT = 45000;
+  var MAX_CARDS = 1500;
+  var MAX_BODY_CHARS = 3200000; // localStorage 5MB 上限，正文約留 3.2M 字元
+
+  var LS = {
+    cards: 'modaily.v2.cards',
+    bodies: 'modaily.v2.bodies',
+    meta: 'modaily.v2.meta',
+    ttl: 'modaily.v2.ttl',
+    gate: 'modaily_gate_until'
+  };
+
+  var state = {
+    cards: [],       // [{link,title,time,image}]  依時間新→舊
+    bodies: {},      // {link: {h: html, a: ts}}
+    meta: { lastOk: 0, lastTry: 0 },
+    ttlMin: 60,
+    activeLink: '',
+    syncing: false,
+    openMonths: null,
+    bodyToken: 0
+  };
+
+  /* ---------------- 小工具 ---------------- */
+  function $(id) { return document.getElementById(id); }
+  function pad(n) { return n < 10 ? '0' + n : '' + n; }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  function escapeHtml(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function absUrl(u) {
+    if (!u) return '';
+    try { return new URL(u, BASE).href; } catch (e) { return u; }
+  }
+
+  function cardTime(c) {
+    var m = /(\d{4})-(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})/.exec(c.time || '');
+    if (!m) return 0;
+    return new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]).getTime();
+  }
+
+  function fmtClock(ts) {
+    if (!ts) return '—';
+    var d = new Date(ts);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function fmtAgo(ts) {
+    if (!ts) return '—';
+    var s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (s < 60) return '剛剛';
+    if (s < 3600) return Math.floor(s / 60) + ' 分鐘前';
+    if (s < 86400) return Math.floor(s / 3600) + ' 小時前';
+    return Math.floor(s / 86400) + ' 天前';
+  }
+
+  function isMobile() { return window.innerWidth <= 900; }
+
+  /* ---------------- 儲存 ---------------- */
+  function readJSON(key, dflt) {
+    try {
+      var raw = localStorage.getItem(key);
+      if (!raw) return dflt;
+      return JSON.parse(raw);
+    } catch (e) { return dflt; }
+  }
+
+  function writeJSON(key, val) {
+    try {
+      localStorage.setItem(key, JSON.stringify(val));
+      return true;
+    } catch (e) {
+      return false;   // 配額不足由呼叫端處理
+    }
+  }
+
+  function loadState() {
+    var cards = readJSON(LS.cards, []);
+    if (!Array.isArray(cards)) cards = [];
+    state.cards = cards;
+    var bodies = readJSON(LS.bodies, {});
+    state.bodies = (bodies && typeof bodies === 'object') ? bodies : {};
+    state.meta = readJSON(LS.meta, { lastOk: 0, lastTry: 0 }) || { lastOk: 0, lastTry: 0 };
+    var ttl = parseInt(localStorage.getItem(LS.ttl) || '', 10);
+    state.ttlMin = (ttl === 0 || ttl === 30 || ttl === 60) ? ttl : 60;
+  }
+
+  function saveCards() {
+    if (state.cards.length > MAX_CARDS) state.cards.length = MAX_CARDS;
+    if (!writeJSON(LS.cards, state.cards)) {
+      // 極端情況：只保留最近 300 篇
+      state.cards = state.cards.slice(0, 300);
+      writeJSON(LS.cards, state.cards);
+    }
+  }
+
+  function saveBodies() {
+    var json = JSON.stringify(state.bodies);
+    if (json.length <= MAX_BODY_CHARS) {
+      if (writeJSON(LS.bodies, state.bodies)) return;
+    }
+    // 超額：按時間由舊到新丟棄正文，直到寫得進去
+    var keys = Object.keys(state.bodies).sort(function (a, b) {
+      return (state.bodies[a].a || 0) - (state.bodies[b].a || 0);
+    });
+    while (keys.length && json.length > MAX_BODY_CHARS * 0.75) {
+      var k = keys.shift();
+      delete state.bodies[k];
+      json = JSON.stringify(state.bodies);
+    }
+    writeJSON(LS.bodies, state.bodies);
+  }
+
+  /* ---------------- 取數（經讀取器取原站 HTML） ---------------- */
+  function readerFetch(url, opts) {
+    opts = opts || {};
+    var timeout = opts.timeout || LIST_TIMEOUT;
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, timeout);
+    var headers = { 'x-respond-with': 'html' };
+    if (opts.noCache) headers['x-no-cache'] = 'true';
+
+    return fetch(READER + url, {
+      method: 'GET',
+      headers: headers,
+      cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      clearTimeout(timer);
+      if (!res.ok) {
+        var err = new Error('HTTP ' + res.status);
+        err.status = res.status;
+        throw err;
+      }
+      return res.text();
+    }, function (e) {
+      clearTimeout(timer);
+      throw e;
+    });
+  }
+
+  /* ---------------- 解析：清單 ---------------- */
+  function parseList(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var out = [];
+    var nodes = doc.querySelectorAll('.channel-large-card');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      var a = el.querySelector('a.channel-large-card-link');
+      if (!a) continue;
+      var href = a.getAttribute('href');
+      if (!href) continue;
+
+      var img = el.querySelector('img.channel-large-card-image');
+      var src = img ? (img.getAttribute('src') || img.getAttribute('data-src') || '') : '';
+
+      var h2 = el.querySelector('.channel-large-card-copy h2');
+      var tm = el.querySelector('.channel-large-card-copy time');
+
+      out.push({
+        link: absUrl(href),
+        image: absUrl(src),
+        title: h2 ? h2.textContent.replace(/\s+/g, ' ').trim() : '',
+        time: tm ? tm.textContent.replace(/\s+/g, ' ').trim() : ''
+      });
+    }
+    return out;
+  }
+
+  function parseMaxPage(html) {
+    var max = 1, m;
+    var re = /col5_(\d+)\.html/g;
+    while ((m = re.exec(html))) {
+      var n = parseInt(m[1], 10);
+      if (n > max) max = n;
+    }
+    return max;
+  }
+
+  /* ---------------- 解析：正文 ---------------- */
+  function extractBody(html) {
+    var doc = new DOMParser().parseFromString(html, 'text/html');
+    var body = doc.querySelector('.article-body');
+    if (!body) return null;
+
+    Array.prototype.forEach.call(body.querySelectorAll('script,style,noscript'), function (n) {
+      n.parentNode.removeChild(n);
+    });
+    Array.prototype.forEach.call(body.querySelectorAll('img'), function (img) {
+      var src = img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-original');
+      if (src) img.setAttribute('src', absUrl(src));
+      img.setAttribute('loading', 'lazy');
+      img.removeAttribute('width');
+      img.removeAttribute('height');
+      img.removeAttribute('mam');
+      img.removeAttribute('url');
+    });
+    Array.prototype.forEach.call(body.querySelectorAll('a[href]'), function (a) {
+      var h = a.getAttribute('href');
+      if (h && h.indexOf('javascript:') !== 0) {
+        a.setAttribute('href', absUrl(h));
+        a.setAttribute('target', '_blank');
+        a.setAttribute('rel', 'noopener noreferrer');
+      }
+    });
+    return body.innerHTML.trim();
+  }
+
+  /* ---------------- 更新清單 ---------------- */
+  function pageUrl(n) {
+    return n <= 1 ? LIST_URL : (BASE + '/col5_' + n + '.html');
+  }
+
+  function mergeCards(fresh) {
+    if (!fresh.length) return 0;
+    var known = {};
+    for (var i = 0; i < state.cards.length; i++) known[state.cards[i].link] = 1;
+
+    var added = [];
+    for (var j = 0; j < fresh.length; j++) {
+      if (known[fresh[j].link]) continue;
+      known[fresh[j].link] = 1;
+      added.push(fresh[j]);
+    }
+    if (!added.length) return 0;
+
+    state.cards = added.concat(state.cards);
+    state.cards.sort(function (a, b) { return cardTime(b) - cardTime(a); });
+    return added.length;
+  }
+
+  function setStatus(text, cls, busy) {
+    var el = $('syncState');
+    if (!el) return;
+    el.className = 'st' + (cls ? ' ' + cls : '');
+    el.innerHTML = (busy ? '<span class="pulse"></span>' : '') + escapeHtml(text);
+  }
+
+  function sync(force) {
+    if (state.syncing) return Promise.resolve(false);
+
+    var age = Date.now() - (state.meta.lastOk || 0);
+    var ttlMs = state.ttlMin * 60 * 1000;
+    if (!force && state.meta.lastOk && ttlMs > 0 && age < ttlMs) {
+      setStatus('本地快取 · 更新於 ' + fmtClock(state.meta.lastOk) + '（' + fmtAgo(state.meta.lastOk) + '）', '', false);
+      return Promise.resolve(false);
+    }
+
+    state.syncing = true;
+    var btn = $('refreshBtn');
+    if (btn) btn.disabled = true;
+    setStatus('正在更新最新消息…', 'busy', true);
+
+    var page = 1;
+    var addedTotal = 0;
+
+    function step() {
+      if (page > MAX_PAGES) return Promise.resolve();
+      var url = pageUrl(page);
+      return readerFetch(url, { noCache: true, timeout: LIST_TIMEOUT }).then(function (html) {
+        var cards = parseList(html);
+        if (!cards.length) return;
+
+        var knownOnPage = 0;
+        for (var i = 0; i < cards.length; i++) {
+          for (var j = 0; j < state.cards.length; j++) {
+            if (state.cards[j].link === cards[i].link) { knownOnPage++; break; }
+          }
+        }
+        // 只在「本頁全是沒見過的」時才繼續翻頁，避免重複抓舊聞
+        addedTotal += mergeCards(cards);
+
+        if (knownOnPage > 0) return;                 // 已接上既有資料
+        var maxPage = parseMaxPage(html);
+        if (page >= maxPage) return;
+        page++;
+        return sleep(PAGE_GAP_MS).then(step);
+      });
+    }
+
+    state.meta.lastTry = Date.now();
+
+    return step().then(function () {
+      state.meta.lastOk = Date.now();
+      writeJSON(LS.meta, state.meta);
+      saveCards();
+      renderList();
+      setStatus('已更新 · ' + fmtClock(state.meta.lastOk) + '（' + state.cards.length + ' 篇）', '', false);
+      return true;
+    }).catch(function (e) {
+      writeJSON(LS.meta, state.meta);
+      var msg = (e && e.status === 429)
+        ? '更新過於頻繁，稍後會自動重試'
+        : (e && e.name === 'AbortError' ? '更新逾時' : '暫時取不到最新消息');
+      var tail = state.meta.lastOk
+        ? ' · 顯示 ' + fmtClock(state.meta.lastOk) + ' 的資料'
+        : '';
+      setStatus(msg + tail, 'warn', false);
+      if (!state.cards.length) showContentError('目前取不到新聞列表（' + msg + '）。請檢查網絡後重試。');
+      return false;
+    }).then(function (r) {
+      state.syncing = false;
+      if (btn) btn.disabled = false;
+      return r;
+    });
+  }
+
+  /* ---------------- 清單渲染 ---------------- */
+  function groupByMonth() {
+    var groups = [];
+    var index = {};
+    for (var i = 0; i < state.cards.length; i++) {
+      var c = state.cards[i];
+      var m = /(\d{4})-(\d{1,2})/.exec(c.time || '');
+      var key = m ? (m[1] + '-' + pad(+m[2])) : 'unknown';
+      var label = m ? (m[1] + '年' + (+m[2]) + '月') : '未知日期';
+      if (!index[key]) {
+        index[key] = { key: key, label: label, items: [] };
+        groups.push(index[key]);
+      }
+      index[key].items.push(c);
+    }
+    return groups;
+  }
+
+  function rememberOpenMonths() {
+    var els = document.querySelectorAll('#listBox .month-group.open');
+    if (!els.length) return;
+    state.openMonths = Array.prototype.map.call(els, function (e) { return e.dataset.month; });
+  }
+
+  function renderList() {
+    var box = $('listBox');
+    if (!box) return;
+    if (!state.cards.length) { box.innerHTML = ''; return; }
+
+    if (!state.openMonths) {
+      var d = new Date();
+      state.openMonths = [d.getFullYear() + '-' + pad(d.getMonth() + 1)];
+    }
+
+    var groups = groupByMonth();
+    var hasCurrent = false;
+    for (var k = 0; k < groups.length; k++) {
+      if (state.openMonths.indexOf(groups[k].key) !== -1) { hasCurrent = true; break; }
+    }
+    var html = [];
+    for (var g = 0; g < groups.length; g++) {
+      var grp = groups[g];
+      var open = hasCurrent ? (state.openMonths.indexOf(grp.key) !== -1) : (g === 0);
+      html.push('<div class="month-group' + (open ? ' open' : '') + '" data-month="' + grp.key + '">');
+      html.push('  <div class="month-header"><span class="left"><span>' + escapeHtml(grp.label) +
+        '</span><span class="count">' + grp.items.length + '</span></span><span class="arrow">▶</span></div>');
+      html.push('  <div class="month-body">');
+      for (var i = 0; i < grp.items.length; i++) {
+        var c = grp.items[i];
+        var act = (c.link === state.activeLink) ? ' active' : '';
+        html.push('    <div class="card' + act + '" data-link="' + escapeHtml(c.link) + '">');
+        html.push('      <img src="' + escapeHtml(c.image) + '" alt="" loading="lazy"' +
+          (c.image ? '' : ' style="visibility:hidden"') + '>');
+        html.push('      <div><div class="card-title">' + escapeHtml(c.title) + '</div>' +
+          '<div class="card-time">' + escapeHtml(c.time) + '</div></div>');
+        html.push('    </div>');
+      }
+      html.push('  </div></div>');
+    }
+    box.innerHTML = html.join('');
+  }
+
+  /* ---------------- 正文顯示 ---------------- */
+  function findCard(link) {
+    for (var i = 0; i < state.cards.length; i++) {
+      if (state.cards[i].link === link) return state.cards[i];
+    }
+    return null;
+  }
+
+  function footerHtml(link) {
+    var f = '<div class="article-footer">';
+    f += '<p class="article-source">原文網址：<a href="' + escapeHtml(link) +
+      '" target="_blank" rel="noopener noreferrer">' + escapeHtml(link) + '</a></p>';
+    f += '<div class="article-disclaimer">' +
+      '<p>本內容僅供個人非營利閱讀、技術研究與教學參考使用，版權歸原著作權人所有。' +
+      '使用者應遵守相關著作權法規，未經授權不得轉載、散布、修改或商用。</p><br>' +
+      '<p>This content is for personal non-profit reading, technical research and educational reference only. ' +
+      'All copyrights belong to the original copyright holders. Users shall comply with relevant copyright laws and regulations. ' +
+      'Reproduction, distribution, modification or commercial use without authorization is prohibited.</p><br>' +
+      '<p>Este conteúdo destina-se apenas à leitura pessoal sem fins lucrativos, investigação técnica e referência educacional. ' +
+      'Todos os direitos de autor pertencem aos respetivos titulares. O utilizador deve cumprir as leis e regulamentos de direitos de autor aplicáveis. ' +
+      'É proibida a reprodução, distribuição, alteração ou utilização comercial sem autorização.</p>' +
+      '</div></div>';
+    return f;
+  }
+
+  function renderArticleShell(card, bodyHtml) {
+    var content = $('content');
+    var header = '<h1 class="article-title">' + escapeHtml(card.title) + '</h1>' +
+      '<div class="article-time">' + escapeHtml(card.time) + '</div>';
+    content.innerHTML = header + bodyHtml + footerHtml(card.link);
+  }
+
+  function showContentError(msg, retryLink) {
+    var content = $('content');
+    var html = '<div class="act-error">' + escapeHtml(msg);
+    if (retryLink) {
+      html += '<br><button data-retry="' + escapeHtml(retryLink) + '">重試</button>';
+    }
+    html += '</div>';
+    if (retryLink) {
+      html += footerHtml(retryLink);
+    }
+    content.innerHTML = html;
+  }
+
+  function markActive(link) {
+    var cards = document.querySelectorAll('#listBox .card');
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].classList.toggle('active', cards[i].getAttribute('data-link') === link);
+    }
+  }
+
+  function scrollContentTop() {
+    if (isMobile()) {
+      var content = $('content');
+      var top = content.getBoundingClientRect().top + window.pageYOffset;
+      window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+    } else {
+      $('content').scrollTop = 0;
+    }
+  }
+
+  function openArticle(link) {
+    var card = findCard(link);
+    if (!card) return;
+
+    state.activeLink = link;
+    state.openMonths = null;
+    rememberOpenMonths();
+    markActive(link);
+
+    if (isMobile() && $('sidebar').classList.contains('sheet-open')) closeSheet();
+    scrollContentTop();
+
+    if (state.bodies[link]) {
+      renderArticleShell(card, '<div class="article-body">' + state.bodies[link].h + '</div>');
+      updateGoTop();
+      return;
+    }
+
+    var token = ++state.bodyToken;
+    renderArticleShell(card, '<div class="act-loading"><span class="spin"></span>正在載入正文…</div>');
+
+    readerFetch(link, { timeout: ARTICLE_TIMEOUT }).then(function (html) {
+      if (token !== state.bodyToken) return;
+      var body = extractBody(html);
+      if (!body) throw new Error('no-body');
+      state.bodies[link] = { h: body, a: Date.now() };
+      saveBodies();
+      renderArticleShell(card, '<div class="article-body">' + body + '</div>');
+      updateGoTop();
+    }).catch(function (e) {
+      if (token !== state.bodyToken) return;
+      var msg = (e && e.status === 429)
+        ? '讀取太頻繁，稍等一會再試。'
+        : '這篇正文暫時取不到（可能是網絡或來源站限制）。';
+      showContentError(msg, link);
+      updateGoTop();
+    });
+  }
+
+  /* ---------------- Bottom Sheet ---------------- */
+  function openSheet() {
+    if (!isMobile()) return;
+    $('sidebar').classList.add('sheet-open');
+    $('sheetBackdrop').classList.add('visible');
+    document.body.classList.add('sheet-active');
+  }
+  function closeSheet() {
+    var s = $('sidebar'), b = $('sheetBackdrop');
+    if (s) s.classList.remove('sheet-open');
+    if (b) b.classList.remove('visible');
+    document.body.classList.remove('sheet-active');
+  }
+
+  /* ---------------- GoTop ---------------- */
+  function getScrollTop() {
+    if (isMobile()) return window.pageYOffset || document.documentElement.scrollTop || 0;
+    var c = $('content');
+    return c ? c.scrollTop : 0;
+  }
+  function goTop() {
+    if (isMobile()) window.scrollTo({ top: 0, behavior: 'smooth' });
+    else $('content').scrollTo({ top: 0, behavior: 'smooth' });
+  }
+  function updateGoTop() {
+    var btn = $('goTopBtn');
+    if (!btn) return;
+    btn.classList.toggle('visible', getScrollTop() > 200);
+  }
+
+  /* ---------------- 門禁 ---------------- */
+  function initGate() {
+    var overlay = $('gateOverlay');
+    if (!overlay) return;
+    var PWD = String.fromCharCode(87, 115, 49, 50, 51, 52, 53, 54); // 與原版一致
+    var TTL = 7 * 24 * 60 * 60 * 1000;
+
+    function valid() {
+      try {
+        var until = localStorage.getItem(LS.gate);
+        return until && Date.now() < parseInt(until, 10);
+      } catch (e) { return false; }
+    }
+    function unlock() {
+      overlay.classList.add('hidden');
+      document.documentElement.classList.remove('gate-locked');
+      document.body.classList.remove('gate-locked');
+    }
+    function submit() {
+      var input = $('gateInput'), err = $('gateError');
+      if (!input) return;
+      if (input.value === PWD) {
+        try { localStorage.setItem(LS.gate, String(Date.now() + TTL)); } catch (e) {}
+        if (err) err.textContent = '';
+        unlock();
+      } else {
+        if (err) err.textContent = '密碼錯誤，請重試';
+        input.value = '';
+        input.focus();
+      }
+    }
+
+    $('gateBtn').addEventListener('click', submit);
+
+    if (valid()) {
+      unlock();
+    } else {
+      document.documentElement.classList.add('gate-locked');
+      document.body.classList.add('gate-locked');
+      var input = $('gateInput');
+      if (input) {
+        input.addEventListener('keydown', function (e) { if (e.key === 'Enter') submit(); });
+        setTimeout(function () { input.focus(); }, 100);
+      }
+    }
+  }
+
+  /* ---------------- PWA ---------------- */
+  function initPWA() {
+    var deferredPrompt = null;
+    window.addEventListener('beforeinstallprompt', function (e) {
+      e.preventDefault();
+      deferredPrompt = e;
+      var btn = $('installBtn');
+      if (btn) btn.classList.add('show');
+    });
+    $('installBtn').addEventListener('click', function () {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      deferredPrompt.userChoice.then(function () {
+        deferredPrompt = null;
+        $('installBtn').classList.remove('show');
+      });
+    });
+    window.addEventListener('appinstalled', function () {
+      $('installBtn').classList.remove('show');
+      deferredPrompt = null;
+    });
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function () {
+        navigator.serviceWorker.register('sw.js').catch(function (e) {
+          console.log('SW registration failed:', e);
+        });
+      });
+    }
+  }
+
+  /* ---------------- 初始化 ---------------- */
+  function seedFromSnapshot() {
+    if (state.cards.length) return Promise.resolve();
+    return fetch('snapshot.json', { cache: 'no-cache' }).then(function (r) {
+      if (!r.ok) return;
+      return r.json();
+    }).then(function (data) {
+      if (!data || !Array.isArray(data.cards)) return;
+      state.cards = data.cards;
+      if (data.bodies && typeof data.bodies === 'object') {
+        state.bodies = Object.assign({}, data.bodies, state.bodies);
+      }
+      state.cards.sort(function (a, b) { return cardTime(b) - cardTime(a); });
+      saveCards();
+      saveBodies();
+      renderList();
+    }).catch(function () { /* 快照不存在或失敗，忽略 */ });
+  }
+
+  function bindUI() {
+    document.addEventListener('click', function (e) {
+      var card = e.target.closest ? e.target.closest('.card') : null;
+      if (card && card.getAttribute('data-link')) {
+        openArticle(card.getAttribute('data-link'));
+        return;
+      }
+      var mh = e.target.closest ? e.target.closest('.month-header') : null;
+      if (mh) {
+        mh.parentElement.classList.toggle('open');
+        rememberOpenMonths();
+        return;
+      }
+      var retry = e.target.closest ? e.target.closest('[data-retry]') : null;
+      if (retry) {
+        var link = retry.getAttribute('data-retry');
+        delete state.bodies[link];
+        openArticle(link);
+        return;
+      }
+    });
+
+    $('menuBtn').addEventListener('click', openSheet);
+    $('sheetClose').addEventListener('click', closeSheet);
+    $('sheetBackdrop').addEventListener('click', closeSheet);
+    $('goTopBtn').addEventListener('click', goTop);
+
+    $('refreshBtn').addEventListener('click', function () {
+      sync(true).then(function () { updateGoTop(); });
+    });
+
+    var sel = $('ttlSel');
+    sel.value = String(state.ttlMin);
+    sel.addEventListener('change', function () {
+      state.ttlMin = parseInt(sel.value, 10) || 0;
+      try { localStorage.setItem(LS.ttl, String(state.ttlMin)); } catch (e) {}
+      if (state.ttlMin > 0) sync(false);
+      else setStatus('已關閉自動更新' + (state.meta.lastOk ? ' · 上次 ' + fmtClock(state.meta.lastOk) : ''), '', false);
+    });
+
+    window.addEventListener('resize', function () {
+      if (!isMobile()) closeSheet();
+      updateGoTop();
+    });
+    window.addEventListener('scroll', updateGoTop, { passive: true });
+    var c = $('content');
+    if (c) c.addEventListener('scroll', updateGoTop, { passive: true });
+
+    // 從背景切回前台且快取過期時，自動補一次
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      if (state.ttlMin <= 0) return;
+      var age = Date.now() - (state.meta.lastOk || 0);
+      if (age > state.ttlMin * 60000) sync(false);
+    });
+  }
+
+  function boot() {
+    initGate();
+    loadState();
+    initPWA();
+    bindUI();
+
+    if (state.cards.length) {
+      renderList();
+      setStatus('本地快取 · 更新於 ' + fmtClock(state.meta.lastOk) + '（' + fmtAgo(state.meta.lastOk) + '）', '', false);
+    } else {
+      setStatus('首次載入…', 'busy', true);
+    }
+
+    seedFromSnapshot().then(function () {
+      if (!state.cards.length) setStatus('正在取回新聞…', 'busy', true);
+      return sync(false);
+    }).then(function (updated) {
+      if (!updated && state.cards.length && !state.meta.lastOk) {
+        setStatus('已載入內建快照（' + state.cards.length + ' 篇）', 'warn', false);
+      }
+      if (state.cards.length && !state.activeLink) {
+        // 桌面寬度預設顯示第一篇，與舊版一致
+        openArticle(state.cards[0].link);
+      }
+      updateGoTop();
+    });
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

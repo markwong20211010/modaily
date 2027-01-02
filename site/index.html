@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>即時新聞 - 澳門日報</title>
+
+<!-- ===== 門禁：早期檢測，已驗證則不渲染覆蓋層 ===== -->
+<script>
+(function(){
+  try {
+    var until = localStorage.getItem('modaily_gate_until');
+    if (until && Date.now() < parseInt(until, 10)) {
+      document.documentElement.classList.add('gate-ok');
+    }
+  } catch(e){}
+})();
+</script>
+
+<!-- ===== favicon / PWA ===== -->
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#1e3a5f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="即時新聞">
+
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Microsoft JhengHei", sans-serif;
+    display: flex; height: 100vh; background: #fafafa;
+  }
+
+  /* ===== 門禁 ===== */
+  html.gate-ok #gateOverlay { display: none; }
+  html.gate-locked, body.gate-locked { overflow: hidden; }
+
+  #gateOverlay {
+    position: fixed; inset: 0; z-index: 9999;
+    background: #f5f5f5;
+    display: flex; align-items: center; justify-content: center;
+    padding: 20px;
+    transition: opacity 0.3s, visibility 0.3s;
+  }
+  #gateOverlay.hidden {
+    opacity: 0; visibility: hidden; pointer-events: none;
+  }
+  .gate-card {
+    background: #fff; border-radius: 16px; padding: 32px 28px;
+    width: 100%; max-width: 380px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+    text-align: center;
+  }
+  .gate-card h2 { margin: 0 0 8px; font-size: 22px; color: #1a1a1a; }
+  .gate-hint { margin: 0 0 20px; font-size: 14px; color: #888; }
+  .gate-card input {
+    width: 100%; padding: 14px 16px; font-size: 18px;
+    border: 1px solid #ddd; border-radius: 10px; outline: none;
+    margin-bottom: 8px; text-align: center;
+    letter-spacing: 2px;
+  }
+  .gate-card input:focus {
+    border-color: #1e3a5f;
+    box-shadow: 0 0 0 3px rgba(30, 58, 95, 0.15);
+  }
+  .gate-error {
+    color: #d32f2f; font-size: 14px;
+    min-height: 20px; margin-bottom: 12px;
+  }
+  #gateBtn {
+    width: 100%; padding: 14px; font-size: 17px; font-weight: 600;
+    background: #1e3a5f; color: #fff;
+    border: none; border-radius: 10px;
+    cursor: pointer; transition: background 0.15s;
+  }
+  #gateBtn:hover { background: #2a5298; }
+  #gateBtn:active { background: #16304d; }
+
+  /* ===== 左側欄 ===== */
+  #sidebar {
+    width: 420px; min-width: 360px; overflow-y: auto;
+    background: #fff; border-right: 1px solid #e0e0e0;
+    padding: 0 10px 10px;
+  }
+  #sheetHeader { display: none; }
+
+  /* ===== 更新狀態列 ===== */
+  #syncBar {
+    position: sticky; top: 0; z-index: 120;
+    display: flex; align-items: center; gap: 8px;
+    padding: 8px 2px;
+    margin: 0 0 6px;
+    background: #fff;
+    border-bottom: 1px solid #f0f0f0;
+    font-size: 13px; color: #8a8a8a;
+  }
+  #syncBar .st { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #syncBar .st.busy { color: #1e3a5f; }
+  #syncBar .st.warn { color: #c46b00; }
+  #syncBar .st.err  { color: #d32f2f; }
+  #syncBar .pulse { display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: currentColor; margin-right: 6px; vertical-align: middle; opacity: .85;
+    animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 0%,100%{ opacity:.25 } 50%{ opacity:1 } }
+
+  #ttlSel {
+    border: 1px solid #e2e2e2; border-radius: 12px; background: #fff;
+    color: #555; font-size: 12px; padding: 3px 6px; outline: none;
+  }
+  #refreshBtn {
+    border: 1px solid #e2e2e2; background: #fff; color: #444;
+    border-radius: 14px; padding: 3px 10px; font-size: 12px;
+    cursor: pointer; line-height: 1.4; white-space: nowrap;
+  }
+  #refreshBtn:hover { background: #f5f5f5; }
+  #refreshBtn[disabled] { opacity: .5; cursor: default; }
+
+  .month-group { margin-bottom: 8px; }
+  .month-header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 14px;
+    font-size: 16.25px; font-weight: 600; color: #444;
+    background: #f3f4f6; border-radius: 8px;
+    cursor: pointer; user-select: none;
+    transition: background 0.15s;
+  }
+  .month-header:hover { background: #e9ebee; }
+  .month-header .left { display: flex; align-items: center; gap: 10px; }
+  .month-header .count {
+    font-weight: 400; font-size: 13.75px; color: #888;
+    background: #fff; padding: 2px 9px; border-radius: 12px;
+  }
+  .month-header .arrow {
+    font-size: 12.5px; color: #999;
+    transition: transform 0.2s;
+    transform: rotate(0deg);
+  }
+  .month-group.open .month-header .arrow { transform: rotate(90deg); }
+  .month-body { display: none; padding-top: 5px; }
+  .month-group.open .month-body { display: block; }
+
+  .card {
+    display: flex; align-items: center; padding: 12px;
+    border-bottom: 1px solid #f0f0f0; cursor: pointer;
+    border-radius: 8px; transition: background 0.15s;
+  }
+  .card:hover { background: #f5f5f5; }
+  .card.active { background: #e8f0fe; }
+  .card img {
+    width: 112px; height: 80px; object-fit: cover;
+    margin-right: 15px; border-radius: 5px;
+    flex-shrink: 0; background: #eee;
+  }
+  .card-title {
+    font-size: 17.5px; line-height: 1.45; color: #222;
+    overflow: hidden; display: -webkit-box;
+    -webkit-line-clamp: 3; -webkit-box-orient: vertical;
+  }
+  .card-time { font-size: 13.75px; color: #999; margin-top: 5px; }
+
+  /* ===== 右側內容 ===== */
+  #content {
+    flex: 1; overflow-y: auto; padding: 0px 0px; background: #fff;
+  }
+  #content .article-title {
+    max-width: 100%; margin: 0 auto 10px; padding: 15px 20px;
+    font-size: 32.5px; line-height: 1.35; color: #1a1a1a;
+    position: sticky; top: 0; background: #fff; z-index: 1000;
+  }
+  #content .article-time {
+    max-width: 100%; margin: 0 auto 35px;
+    font-size: 16.25px; color: #999;
+    padding: 0px 20px;
+  }
+  #content .article-body {
+    max-width: 100%; margin: 10px auto; padding: 0 20px;
+    line-height: 1.8; font-size: 20px; color: #333;
+  }
+  #content .article-body img {
+    max-width: 100%; height: auto; display: block;
+    margin: 25px auto; border-radius: 8px;
+  }
+  #content .article-body p { margin: 0 0 20px; }
+  #content .article-body iframe,
+  #content .article-body video { max-width: 100%; }
+
+  /* ===== 文章底部：原文連結 + 三語免責聲明 ===== */
+  #content .article-footer {
+    max-width: 100%; margin: 30px auto 50px; padding: 0 20px;
+  }
+  #content .article-source {
+    font-size: 16.25px; line-height: 1.6; color: #555;
+    margin: 0 0 20px; word-break: break-all;
+  }
+  #content .article-source a { color: #1e3a5f; text-decoration: underline; }
+  #content .article-source a:hover { color: #2a5298; }
+
+  #content .article-disclaimer {
+    font-size: 14px; line-height: 1.7; color: #999;
+    border-top: 1px solid #eee; padding-top: 16px; margin: 0;
+  }
+  #content .article-disclaimer p { margin: 0; }
+
+  /* ===== 文章載入中 / 失敗 ===== */
+  #content .act-loading {
+    padding: 40px 20px; color: #999; font-size: 17px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  #content .act-loading .spin {
+    width: 16px; height: 16px; border-radius: 50%;
+    border: 2px solid #dfe3e8; border-top-color: #1e3a5f;
+    animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #content .act-error {
+    margin: 40px 20px; padding: 18px 20px;
+    background: #fff6f6; border: 1px solid #f3d6d6; border-radius: 10px;
+    color: #a12626; font-size: 16.5px; line-height: 1.7;
+  }
+  #content .act-error button {
+    margin-top: 12px; padding: 8px 16px; border-radius: 8px;
+    border: 1px solid #e0b4b4; background: #fff; color: #a12626;
+    font-size: 15px; cursor: pointer;
+  }
+
+  .placeholder { color: #aaa; text-align: center; margin-top: 150px; font-size: 18.75px; }
+
+  /* ===== GoTop ===== */
+  #goTopBtn {
+    position: fixed; right: 24px; bottom: 24px;
+    width: 52px; height: 52px;
+    border-radius: 50%; border: none;
+    background: #444; color: #fff;
+    font-size: 24px; line-height: 1; padding: 0;
+    cursor: pointer;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.25);
+    opacity: 0; visibility: hidden;
+    transition: opacity 0.2s, visibility 0.2s, background 0.15s, transform 0.15s;
+    z-index: 2000;
+  }
+  #goTopBtn.visible { opacity: 1; visibility: visible; }
+  #goTopBtn:hover { background: #222; transform: translateY(-2px); }
+  #goTopBtn:active { transform: translateY(0); }
+
+  /* ===== PWA 安裝按鈕 ===== */
+  #installBtn {
+    position: fixed; top: 16px; right: 16px;
+    display: none;
+    align-items: center; gap: 6px;
+    padding: 10px 18px;
+    border-radius: 24px;
+    background: #1e3a5f; color: #fff;
+    border: none; cursor: pointer;
+    font-size: 15px; font-weight: 600;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.22);
+    z-index: 2200;
+    transition: background 0.15s, transform 0.15s;
+  }
+  #installBtn.show { display: inline-flex; }
+  #installBtn:hover { background: #2a5298; transform: translateY(-1px); }
+  #installBtn:active { transform: translateY(0); }
+
+  /* ===== Bottom Sheet ===== */
+  #menuBtn { display: none; }
+  #sheetBackdrop {
+    position: fixed; inset: 0;
+    background: rgba(0, 0, 0, 0.4);
+    opacity: 0; visibility: hidden;
+    transition: opacity 0.3s, visibility 0.3s;
+    z-index: 2400;
+  }
+  #sheetBackdrop.visible { opacity: 1; visibility: visible; }
+
+  /* ===== Mobile ===== */
+  @media (max-width: 900px) {
+    body {
+      flex-direction: column;
+      height: auto;
+      min-height: 100vh;
+    }
+    #content {
+      order: 1;
+      flex: none;
+      width: 100%;
+      overflow-y: visible;
+      min-height: 100vh;
+      padding-bottom: 90px;
+    }
+    #content .article-title { padding: 15px 16px; }
+    #content .article-time  { padding: 0 16px; }
+    #content .article-body  { padding: 0 16px; }
+    #content .article-footer { padding: 0 16px; }
+
+    #sidebar {
+      position: fixed;
+      left: 0; right: 0; bottom: 0; top: auto;
+      width: 100%; min-width: 0;
+      height: 80vh; max-height: 80vh;
+      overflow-y: auto;
+      background: #fff;
+      border-right: none;
+      border-top: 1px solid #e0e0e0;
+      border-radius: 16px 16px 0 0;
+      box-shadow: 0 -6px 28px rgba(0, 0, 0, 0.18);
+      padding: 0;
+      transform: translateY(100%);
+      transition: transform 0.3s ease;
+      z-index: 2500;
+      -webkit-overflow-scrolling: touch;
+    }
+    #sidebar.sheet-open { transform: translateY(0); }
+
+    #sheetHeader {
+      display: flex; align-items: center; justify-content: space-between;
+      position: sticky; top: 0;
+      padding: 12px 16px;
+      background: #fff;
+      border-bottom: 1px solid #eee;
+      z-index: 100;
+      border-radius: 16px 16px 0 0;
+    }
+    #sheetHeader .title { font-weight: 600; font-size: 16.25px; color: #333; }
+    #sheetClose {
+      border: none; background: #f0f0f0; color: #666;
+      width: 32px; height: 32px; border-radius: 50%;
+      font-size: 16px; cursor: pointer; line-height: 1;
+    }
+    #sheetClose:hover { background: #e0e0e0; }
+
+    #sheetContent { padding: 10px; }
+
+    #syncBar { top: 57px; margin: 0 0 6px; }
+
+    #menuBtn {
+      display: block;
+      position: fixed;
+      left: 50%; bottom: 20px;
+      transform: translateX(-50%);
+      padding: 14px 26px;
+      border-radius: 30px;
+      background: #222; color: #fff;
+      border: none;
+      font-size: 16.25px; font-weight: 600;
+      cursor: pointer;
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+      z-index: 2300;
+      white-space: nowrap;
+    }
+    #menuBtn:active { background: #000; }
+
+    body.sheet-active { overflow: hidden; }
+    body.sheet-active #menuBtn { display: none; }
+    body.sheet-active #goTopBtn.visible { opacity: 0; visibility: hidden; }
+
+    #goTopBtn { right: 15px; bottom: 15px; width: 48px; height: 48px; font-size: 22px; }
+
+    #installBtn { top: 10px; right: 10px; padding: 8px 14px; font-size: 14px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- ===== 門禁覆蓋層 ===== -->
+<div id="gateOverlay">
+  <div class="gate-card">
+    <h2>請輸入密碼</h2>
+    <p class="gate-hint">驗證後此設備 7 天內免輸入</p>
+    <input type="password" id="gateInput" placeholder="密碼" autocomplete="current-password">
+    <div id="gateError" class="gate-error"></div>
+    <button id="gateBtn">進入</button>
+  </div>
+</div>
+
+<div id="sidebar">
+  <div id="sheetHeader">
+    <span class="title">新聞菜單</span>
+    <button id="sheetClose" aria-label="關閉">✕</button>
+  </div>
+  <div id="sheetContent">
+    <div id="syncBar">
+      <span class="st" id="syncState"><span class="pulse"></span>準備中…</span>
+      <select id="ttlSel" title="自動更新間隔">
+        <option value="0">不自動</option>
+        <option value="30">30 分</option>
+        <option value="60">60 分</option>
+      </select>
+      <button id="refreshBtn">↻ 更新</button>
+    </div>
+    <div id="listBox"></div>
+  </div>
+</div>
+
+<div id="content">
+  <div class="placeholder">← 點擊左側新聞查看內容</div>
+</div>
+
+<div id="sheetBackdrop"></div>
+<button id="menuBtn" aria-label="打開新聞菜單">☰ 新聞菜單</button>
+<button id="goTopBtn" title="回到頂部" aria-label="回到頂部">↑</button>
+<button id="installBtn" title="安裝到桌面" aria-label="安裝到桌面">⬇ 安裝</button>
+
+<script src="app.js"></script>
+</body>
+</html>

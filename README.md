@@ -3,3 +3,73 @@
 This content is for personal non-profit reading, technical research and educational reference only. All copyrights belong to the original copyright holders. Users shall comply with relevant copyright laws and regulations. Reproduction, distribution, modification or commercial use without authorization is prohibited.
 
 Este conteúdo destina-se apenas à leitura pessoal sem fins lucrativos, investigação técnica e referência educacional. Todos os direitos de autor pertencem aos respetivos titulares. O utilizador deve cumprir as leis e regulamentos de direitos de autor aplicáveis. É proibida a reprodução, distribuição, alteração ou utilização comercial sem autorização.
+
+---
+
+# 澳門日報 · 即時新聞（前端直連版）
+
+線上：https://markwong20211010.github.io/modaily/
+
+## 架構
+
+以前：GitHub Actions 每 4 小時跑一次 `fetch_news.py`，抓列表 + 全部正文 + 下載圖片，再把整頁 `index.html` 發佈到 Pages。排程不穩就整站停更。
+
+現在：**沒有排程**。Pages 上只放一個靜態殼，打開頁面時才由瀏覽器自己去取最新消息。
+
+```
+site/
+  index.html     外殼（樣式、門禁、版面）
+  app.js         取數 / 快取 / 渲染
+  snapshot.json  首屏墊底資料（清單 + 頭幾篇正文）
+  manifest.json  sw.js  icon-192.png  icon-512.png
+```
+
+### 取數方式
+
+來源站 `https://www.modaily.cn/col5.html` 不帶 CORS 標頭，瀏覽器直連會被擋，
+所以走公開讀取器 `https://r.jina.ai/` 取回**原站 HTML**：
+
+```js
+fetch('https://r.jina.ai/https://www.modaily.cn/col5.html', {
+  headers: { 'x-respond-with': 'html', 'x-no-cache': 'true' }
+});
+```
+
+拿到的就是原站 DOM，因此解析規則沿用舊版：`.channel-large-card`、`.article-body`。
+
+### 快取與增量
+
+| 內容 | 存放 | 有效期 |
+| --- | --- | --- |
+| 新聞清單 | `localStorage: modaily.v2.cards` | 由「自動更新間隔」控制，預設 60 分（可選 30 分 / 不自動） |
+| 文章正文 | `localStorage: modaily.v2.bodies` | **永久**，同一篇抓過就不再抓 |
+| 圖片 | 直接引用原站 URL | 交給瀏覽器快取 |
+
+- 清單只會翻到「出現看過的舊聞」為止，不會重抓整份歷史。
+- 正文只在使用者點開時抓一次，之後重看完全離線。
+- 更新失敗時不清空資料，狀態列會顯示「暫時取不到最新消息 · 顯示 HH:MM 的資料」。
+- 首次開啟（localStorage 為空）先讀 `snapshot.json`，再由背景更新，不會白畫面。
+
+### 更新墊底快照（可選）
+
+```bash
+python tools/build_snapshot.py        # 3 頁清單 + 10 篇正文
+python tools/build_snapshot.py 5 20   # 5 頁 + 20 篇
+```
+
+只用標準庫，不需要 requests / bs4。腳本故意不偽裝瀏覽器 UA（讀取器前面的 Cloudflare 會回 403）。
+
+### 發佈
+
+`.github/workflows/update.yml` 只剩「push 到 main → 上傳 `site/` → 部署 Pages」，
+`schedule` 已移除，Actions 不會再自己跑。
+
+### 已知限制
+
+- 讀取器免費額度約每分鐘 20 次，正常使用（每次開站 1–2 次請求）不會碰到；連續快速點開很多篇會短暫 429，稍等即可。
+- 來源站改版（class 名或 `<!--enpcontent-->` 標記）會令解析失效，到時改 `app.js` 的 `parseList` / `extractBody` 即可。
+- 正文與圖片仍屬原著作權人，頁面底部保留三語免責聲明。
+
+## 舊版工具（已不需要，留作備份）
+
+`tools/fetch_news.py`：原本由 Actions 執行的伺服器端版本，能生成整站離線副本；現在只作參考。
